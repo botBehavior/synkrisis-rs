@@ -247,6 +247,11 @@ impl Recorder {
         Ok(recorder)
     }
 
+    /// The run as it stands, for a live terminal line.
+    pub fn snapshot(&self) -> Run {
+        self.inner.lock().expect("run status").run.clone()
+    }
+
     pub fn progress(&self, index: usize, progress: &Progress) {
         {
             let mut inner = self.inner.lock().expect("run status");

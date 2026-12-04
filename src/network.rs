@@ -22,6 +22,11 @@ impl Network {
             .try_fold(Self::default(), Self::with_bearer_env)
     }
 
+    /// A token already in hand (e.g. from a token file), for one HTTPS origin.
+    pub fn with_bearer_token(self, origin: &str, token: String) -> Result<Self> {
+        self.with_bearer(&format!("{origin}=TOKEN"), |_| Ok(token))
+    }
+
     pub fn with_bearer_env(self, scope: &str) -> Result<Self> {
         self.with_bearer(scope, |name| {
             std::env::var(name).context("read bearer-token environment variable")

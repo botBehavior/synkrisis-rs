@@ -166,7 +166,7 @@ fn validate_metalink_root(input: &str) -> Result<()> {
     }
 }
 
-fn relative_path(path: &str) -> Result<PathBuf> {
+pub(crate) fn relative_path(path: &str) -> Result<PathBuf> {
     let mut output = PathBuf::new();
     for name in path.split('/') {
         ensure!(

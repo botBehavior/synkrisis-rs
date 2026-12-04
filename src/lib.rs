@@ -2,6 +2,7 @@ mod checkpoint;
 pub mod control;
 mod http;
 mod http_budget;
+pub mod hub;
 mod network;
 pub use network::Network;
 pub mod manifest;

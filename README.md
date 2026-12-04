@@ -27,6 +27,22 @@ For gated origins, `--auth-env https://host.example=ARTIFACT_TOKEN` reads the be
 
 Known-size transfers check free space before discarding existing staging state. Quotas or another process can still exhaust space during a transfer. Fix the storage condition and rerun with the same destination to reuse durable ranges.
 
+## The short form
+
+```sh
+synkrisis org/repo                         # whole Hugging Face repo → ./repo
+synkrisis org/repo '*Q4_K_M*' /data/models/x # matching files, into a chosen directory
+synkrisis https://huggingface.co/org/repo/blob/main/file.gguf models/
+synkrisis hf:datasets/org/set@v1.0 --dry-run # resolve and list, fetch nothing
+synkrisis https://example.org/file.tar.zst   # any URL → ./file.tar.zst
+synkrisis release.meta4 out/                 # a manifest runs as a batch
+synkrisis                                    # what is transferring now, what finished
+```
+
+Hub pulls resolve the revision to one commit and fetch every file from it. LFS files are verified against the hub's SHA-256. Small files are checked by size. A repo pull leaves `.synkrisis.json` with the commit and file list. Gated repos need the terms accepted on the repo page and a token in `HF_TOKEN` or `~/.cache/huggingface/token` (`$HF_HOME/token`). The token goes to the hub origin over HTTPS only. `HF_ENDPOINT` points at another hub. The short form defaults to 16 concurrent requests and 4 files at once.
+
+Every transfer, from either form, writes live status under the profile's `runs/` directory. Bare `synkrisis` and the desktop both read it.
+
 ## Desktop and local CLI access
 
 In the desktop, choose a direct download or a batch manifest, enter the destination, and start the job. Pause and resume use the same checkpoints as the CLI. Closing the last window checkpoints and pauses jobs by default. **Continue after closing** keeps pending work running locally, and opening the desktop again reconnects to that queue. **Transfer limits** sets request concurrency, per-origin concurrency, buffer and range size, timeout, and download bandwidth. Pause active and queued jobs before applying new limits. Changing piece size may invalidate a checkpoint when the job supplies no explicit piece table.
