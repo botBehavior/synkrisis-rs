@@ -44,6 +44,8 @@ struct Fixture {
     url: reqwest::Url,
     fail_after_first_piece: Arc<AtomicBool>,
     corrupt: Arc<AtomicBool>,
+    /// Range requests past the first piece answered 429 before the fixture serves again.
+    throttle: Arc<AtomicU64>,
     requests: Arc<Mutex<Vec<(usize, usize)>>>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -56,18 +58,21 @@ impl Fixture {
         let address = listener.local_addr().unwrap();
         let fail_after_first_piece = Arc::new(AtomicBool::new(false));
         let corrupt = Arc::new(AtomicBool::new(false));
+        let throttle = Arc::new(AtomicU64::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let serve = {
             let fail = Arc::clone(&fail_after_first_piece);
             let corrupt = Arc::clone(&corrupt);
+            let throttle = Arc::clone(&throttle);
             let requests = Arc::clone(&requests);
             let stop = Arc::clone(&stop);
             thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ = respond(stream, segmented, &fail, &corrupt, &requests);
+                            let _ =
+                                respond(stream, segmented, &fail, &corrupt, &throttle, &requests);
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
@@ -81,6 +86,7 @@ impl Fixture {
             url: format!("http://{address}/file").parse().unwrap(),
             fail_after_first_piece,
             corrupt,
+            throttle,
             requests,
             stop,
             thread: Some(serve),
@@ -100,6 +106,7 @@ fn respond(
     segmented: bool,
     fail: &AtomicBool,
     corrupt: &AtomicBool,
+    throttle: &AtomicU64,
     requests: &Mutex<Vec<(usize, usize)>>,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
@@ -121,6 +128,14 @@ fn respond(
     }
     if let Some((start, end)) = range.filter(|_| segmented) {
         requests.lock().unwrap().push((start, end));
+        if start >= 8
+            && throttle.load(Ordering::Relaxed) > 0
+            && throttle.fetch_sub(1, Ordering::Relaxed) > 0
+        {
+            return stream.write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
         if start >= 8 && fail.load(Ordering::Relaxed) {
             return stream.write_all(
                 b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -241,6 +256,42 @@ async fn reassigns_a_failed_range_to_another_mirror() {
     assert_eq!(fs::read(destination).unwrap(), DATA);
     assert!(primary.requests.lock().unwrap().contains(&(16, 23)));
     assert!(mirror.requests.lock().unwrap().contains(&(16, 23)));
+}
+
+#[tokio::test]
+async fn waits_out_a_throttled_sole_source() {
+    let scratch = Scratch::new();
+    let destination = scratch.0.join("artifact");
+    let fixture = Fixture::new(true);
+    // Two 429s exhaust the ordinary two-round budget; throttled rounds must not consume it.
+    fixture.throttle.store(2, Ordering::Relaxed);
+    let receipt = engine()
+        .fetch(job(&fixture, destination.clone()))
+        .await
+        .unwrap();
+    assert_eq!(fixture.throttle.load(Ordering::Relaxed), 0);
+    assert!(receipt.sha256_verified);
+    assert_eq!(fs::read(destination).unwrap(), DATA);
+}
+
+#[tokio::test]
+async fn skips_a_throttled_source_without_waiting_when_a_mirror_serves() {
+    let scratch = Scratch::new();
+    let destination = scratch.0.join("artifact");
+    let primary = Fixture::new(true);
+    let mirror = Fixture::new(true);
+    primary.throttle.store(u64::MAX, Ordering::Relaxed);
+    let mut job = job(&primary, destination.clone());
+    job.sources.push(mirror.url.clone());
+    let started = std::time::Instant::now();
+    let receipt = engine().fetch(job).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "waited {:?} on a throttled source while a mirror could serve",
+        started.elapsed()
+    );
+    assert!(receipt.sha256_verified);
+    assert_eq!(fs::read(destination).unwrap(), DATA);
 }
 
 #[tokio::test]
@@ -424,6 +475,7 @@ fn cli_runs_jobs_across_origins_and_reuses_verified_destinations() {
                 false,
                 &AtomicBool::new(false),
                 &AtomicBool::new(false),
+                &AtomicU64::new(0),
                 &Mutex::new(Vec::new()),
             )
             .unwrap();
@@ -812,6 +864,7 @@ async fn desktop_reattaches_to_background_worker_with_cli_still_disabled() {
             false,
             &AtomicBool::new(false),
             &AtomicBool::new(false),
+            &AtomicU64::new(0),
             &Mutex::new(Vec::new()),
         )
         .unwrap();
@@ -1093,6 +1146,7 @@ async fn uploads_only_durable_pieces_during_transfer_and_does_not_seed_by_defaul
                 true,
                 &AtomicBool::new(false),
                 &AtomicBool::new(false),
+                &AtomicU64::new(0),
                 &Mutex::new(Vec::new()),
             )
             .unwrap();

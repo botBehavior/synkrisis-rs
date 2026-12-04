@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
     StatusCode, Url,
-    header::{CONTENT_ENCODING, CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_MATCH, RANGE},
+    header::{
+        CONTENT_ENCODING, CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_MATCH, RANGE, RETRY_AFTER,
+    },
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,10 +18,12 @@ use crate::{ReceivedPiece, http_budget::Http};
 /// resolver itself, so asking it once per piece turns a large pull into tens of thousands
 /// of throttled requests.
 const RESOLVED_TTL: Duration = Duration::from_secs(10 * 60);
-/// Throttled (429/503) attempts a single request waits through before it gives up.
+/// Rounds in which every source was throttled that a request waits through before it
+/// gives up.
 const THROTTLE_WAITS: u32 = 12;
 
-/// A source answered 429 or 503: retryable after a pause, not a broken source.
+/// A source answered 429, or 503 with Retry-After: retryable after a pause, not a broken
+/// source. A bare 503 is an ordinary failure, so a dead mirror is skipped promptly.
 #[derive(Debug)]
 pub struct Throttled(pub StatusCode);
 
@@ -31,17 +35,18 @@ impl std::fmt::Display for Throttled {
 
 impl std::error::Error for Throttled {}
 
-fn throttling(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-    )
+fn throttling(response: &reqwest::Response) -> bool {
+    match response.status() {
+        StatusCode::TOO_MANY_REQUESTS => true,
+        StatusCode::SERVICE_UNAVAILABLE => response.headers().contains_key(RETRY_AFTER),
+        _ => false,
+    }
 }
 
-/// 1 s, 2 s, 4 s ... capped at 60 s. The origin's own Retry-After cooldown in `Http`
-/// applies on top of this.
+/// 1 s, 2 s, 4 s ... capped at 60 s, for wait = 1, 2, 3 ... The origin's own Retry-After
+/// cooldown in `Http` applies on top of this.
 fn throttle_pause(wait: u32) -> Duration {
-    Duration::from_secs((1u64 << wait.min(6)).min(60))
+    Duration::from_secs((1u64 << wait.saturating_sub(1).min(6)).min(60))
 }
 
 pub enum Probe {
@@ -127,7 +132,7 @@ async fn probe_once(http: &Http, url: Url, expected: Option<u64>) -> Result<Prob
     headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
     let transfer = http.get_initial(url.clone(), headers).await?;
     let response = &transfer.response;
-    if throttling(response.status()) {
+    if throttling(response) {
         return Err(Throttled(response.status()).into());
     }
     check_encoding(response.headers())?;
@@ -191,12 +196,22 @@ pub async fn piece(
     pin_source: bool,
 ) -> Result<ReceivedPiece> {
     let (start, end) = range.into_inner();
+    // Ordinary failures get two rounds over the sources. A throttled source is skipped in
+    // favour of the next one; only a round in which every source was throttled waits, and
+    // such rounds don't use up the ordinary budget.
     let rounds = 2;
+    let mut attempt = 0;
+    let mut waits = 0;
     let mut last_error = None;
-    for attempt in 0..rounds {
+    while attempt < rounds {
+        let mut all_throttled = true;
         for offset in 0..sources.len() {
             let source = &sources[(index + offset) % sources.len()];
-            match fetch_piece_patiently(http, source, start, end, pin_source).await {
+            let result = fetch_piece(http, source, start, end, pin_source).await;
+            if !matches!(&result, Err(error) if error.is::<Throttled>()) {
+                all_throttled = false;
+            }
+            match result {
                 Ok(bytes) => {
                     if expected_hash
                         .is_none_or(|hash| format!("{:x}", Sha256::digest(&bytes.bytes)) == hash)
@@ -210,30 +225,17 @@ pub async fn piece(
                 Err(error) => last_error = Some(error),
             }
         }
-        if attempt + 1 < rounds {
+        if all_throttled && waits < THROTTLE_WAITS {
+            waits += 1;
+            tokio::time::sleep(throttle_pause(waits)).await;
+            continue;
+        }
+        attempt += 1;
+        if attempt < rounds {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
     Err(last_error.context("no eligible source")?).with_context(|| format!("range {start}-{end}"))
-}
-
-async fn fetch_piece_patiently(
-    http: &Http,
-    source: &Source,
-    start: u64,
-    end: u64,
-    pin_source: bool,
-) -> Result<ReceivedPiece> {
-    let mut waits = 0;
-    loop {
-        match fetch_piece(http, source, start, end, pin_source).await {
-            Err(error) if waits < THROTTLE_WAITS && error.is::<Throttled>() => {
-                waits += 1;
-                tokio::time::sleep(throttle_pause(waits)).await;
-            }
-            other => return other,
-        }
-    }
 }
 
 async fn fetch_piece(
@@ -260,7 +262,7 @@ async fn fetch_piece(
         .await?;
     if pinned.is_some()
         && transfer.response.status() != StatusCode::PARTIAL_CONTENT
-        && !throttling(transfer.response.status())
+        && !throttling(&transfer.response)
     {
         // The reused redirect target went stale (an expired signature, a moved object):
         // forget it and ask the source URL again.
@@ -269,7 +271,7 @@ async fn fetch_piece(
         transfer = http.get(source.url.clone(), headers).await?;
     }
     let response = &mut transfer.response;
-    if throttling(response.status()) {
+    if throttling(response) {
         return Err(Throttled(response.status()).into());
     }
     ensure!(
