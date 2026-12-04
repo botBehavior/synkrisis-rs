@@ -20,6 +20,7 @@ use synkrisis::{
     control::{self, DesktopClient, Operation},
     manifest,
     queue::{Queue, Row, Snapshot, Status},
+    runs,
 };
 
 #[derive(Parser)]
@@ -143,6 +144,9 @@ impl LimitForm {
 
 struct Desktop {
     client: Arc<DesktopClient>,
+    root: PathBuf,
+    /// Transfers started from the command line, read from their live status files.
+    runs: Vec<runs::Listed>,
     polling: bool,
     changing: bool,
     snapshot: Snapshot,
@@ -194,10 +198,12 @@ fn main() -> Result<()> {
         return runtime.block_on(control::serve(&root, queue));
     }
 
-    let (client, snapshot) = runtime.block_on(open_desktop(root))?;
+    let (client, snapshot) = runtime.block_on(open_desktop(root.clone()))?;
     let client = Arc::new(client);
     iced::application(
         move || Desktop {
+            runs: runs::list(&root).unwrap_or_default(),
+            root: root.clone(),
             snapshot: snapshot.clone(),
             client: Arc::clone(&client),
             polling: false,
@@ -288,6 +294,7 @@ impl Desktop {
             Message::Tick => return Task::none(),
             Message::Polled(result) => {
                 self.polling = false;
+                self.runs = runs::list(&self.root).unwrap_or_default();
                 if !self.changing {
                     match result {
                         Ok(snapshot) => self.snapshot = snapshot,
@@ -589,7 +596,15 @@ impl Desktop {
                 .style(container::rounded_box),
             );
         }
-        content = content.push(add).push(text("Queue").size(19));
+        content = content.push(add);
+        if !self.runs.is_empty() {
+            content = content.push(text("Command line").size(19));
+            content = self
+                .runs
+                .iter()
+                .fold(content, |content, listed| content.push(run_row(listed)));
+        }
+        content = content.push(text("Queue").size(19));
         if let Some(error) = self.error.as_deref().or(self.snapshot.notice.as_deref()) {
             content = content.push(text(error).style(text::danger));
         }
@@ -604,6 +619,114 @@ impl Desktop {
             .width(Fill)
             .height(Fill)
             .into()
+    }
+}
+
+fn run_row(listed: &runs::Listed) -> Element<'_, Message> {
+    let run = &listed.run;
+    let done = run
+        .jobs
+        .iter()
+        .filter(|job| job.state == runs::State::Done)
+        .count();
+    let failed = run
+        .jobs
+        .iter()
+        .filter(|job| job.state == runs::State::Failed)
+        .count();
+    let running = !run.finished && !listed.interrupted;
+    let state = if listed.interrupted {
+        "Interrupted · rerun the same command to resume".to_owned()
+    } else if running {
+        let rate = run.bytes_per_second();
+        let mut state = format!("Downloading · {}/s", human(rate));
+        if let Some(total) = run.total()
+            && rate > 0
+        {
+            state += &format!(" · {} left", eta(total.saturating_sub(run.bytes()) / rate));
+        }
+        state
+    } else if failed > 0 {
+        format!("{failed} failed")
+    } else if done == run.jobs.len() {
+        "Completed".to_owned()
+    } else {
+        "Stopped · rerun the same command to resume".to_owned()
+    };
+    let name = if run.jobs.len() == 1 {
+        run.name.clone()
+    } else {
+        format!("{} · {done}/{} files", run.name, run.jobs.len())
+    };
+    let amount = match run.total() {
+        Some(total) => format!("{} / {}", human(run.bytes()), human(total)),
+        None => human(run.bytes()),
+    };
+    let mut body = column![
+        text(name).size(15),
+        text(state).size(13),
+        text(amount).size(12)
+    ]
+    .spacing(3)
+    .width(Fill);
+    if let Some(total) = run.total().filter(|total| *total > 0) {
+        body = body.push(progress_bar(
+            0.0..=1.0,
+            (run.bytes() as f64 / total as f64).min(1.0) as f32,
+        ));
+    }
+    if run.jobs.len() > 1 {
+        for job in run.jobs.iter().filter(|job| {
+            matches!(
+                job.state,
+                runs::State::Probing | runs::State::Transferring | runs::State::Verifying
+            ) || job.state == runs::State::Failed
+        }) {
+            let file = job
+                .destination
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let line = match (&job.error, job.total) {
+                (Some(error), _) => format!("{file} · {error}"),
+                (None, Some(total)) => format!(
+                    "{file} · {} / {} · {}/s",
+                    human(job.bytes),
+                    human(total),
+                    human(job.bytes_per_second)
+                ),
+                (None, None) => format!("{file} · {}", human(job.bytes)),
+            };
+            body = body.push(text(line).size(12));
+        }
+    }
+    container(body)
+        .width(Fill)
+        .padding(12)
+        .style(container::rounded_box)
+        .into()
+}
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn eta(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        _ => format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60),
     }
 }
 
@@ -731,5 +854,44 @@ mod tests {
                 .into_iter()
                 .any(|message| matches!(message, Message::StopSharing(19)))
         );
+    }
+
+    #[test]
+    fn a_running_cli_batch_shows_rate_progress_and_its_active_files() {
+        let job = |name: &str, state, bytes, rate| runs::RunJob {
+            destination: PathBuf::from("/data/models/x").join(name),
+            state,
+            bytes,
+            reused_bytes: 0,
+            total: Some(2_000_000_000),
+            bytes_per_second: rate,
+            verified: None,
+            error: None,
+        };
+        let listed = runs::Listed {
+            run: runs::Run {
+                version: 1,
+                pid: std::process::id(),
+                name: "qwen".to_owned(),
+                started: 0,
+                updated: 0,
+                finished: false,
+                jobs: vec![
+                    job("a.gguf", runs::State::Done, 2_000_000_000, 0),
+                    job("b.gguf", runs::State::Transferring, 500_000_000, 40_000_000),
+                ],
+            },
+            interrupted: false,
+        };
+        let mut simulator = iced_test::simulator(run_row(&listed));
+        assert!(simulator.find("qwen · 1/2 files").is_ok());
+        assert!(simulator.find("Downloading · 40.0 MB/s · 37s left").is_ok());
+        assert!(simulator.find("2.5 GB / 4.0 GB").is_ok());
+        assert!(
+            simulator
+                .find("b.gguf · 500.0 MB / 2.0 GB · 40.0 MB/s")
+                .is_ok()
+        );
+        assert!(simulator.find("a.gguf · 2.0 GB / 2.0 GB · 0 B/s").is_err());
     }
 }
