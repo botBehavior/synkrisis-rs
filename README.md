@@ -19,7 +19,7 @@ synkrisis batch manifest.json --output-dir ./downloads --json
 synkrisis batch release.meta4 --format metalink --output-dir ./downloads
 ```
 
-Create the destination directory first. A JSON batch uses `{"version":1,"jobs":[...]}`. Each job has a relative `path`, a `sources` array, and optional `length`, `sha256`, `pieces`, and `peer` fields. A piece table uses `{"bytes":4194304,"sha256":[...]}` with hashes in file order, including the final short piece. Metalink 4 imports HTTP(S) mirrors and SHA-256 whole-file or piece hashes.
+A JSON batch uses `{"version":1,"jobs":[...]}`. Each job has a relative `path`, a `sources` array, and optional `length`, `sha256`, `pieces`, and `peer` fields. A piece table uses `{"bytes":4194304,"sha256":[...]}` with hashes in file order, including the final short piece. Metalink 4 imports HTTP(S) mirrors and SHA-256 whole-file or piece hashes.
 
 Verified destinations can be reused on rerun. For unfinished transfers, Synkrisis reuses recorded ranges when the digest or strong source validator and the checkpoint geometry match. With a trusted piece table, Synkrisis rechecks staged pieces and refetches only those that fail verification. Downloads without range support stream into staging. Those streams restart from the beginning if interrupted. Keep the staging files until the transfer finishes. Current publication requires a destination filesystem that supports hard links.
 

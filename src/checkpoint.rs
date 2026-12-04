@@ -60,18 +60,31 @@ impl Paths {
         })
     }
 
-    pub fn lock(&self) -> Result<File> {
-        validate_file(&self.lock)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.lock)?;
-        FileExt::try_lock_exclusive(&lock).context("destination is in use")?;
-        for path in [&self.part, &self.checkpoint, &self.next] {
-            validate_file(path)?;
+    /// Take the destination's exclusive lock. The lock file is removed when the returned
+    /// guard drops, so a finished transfer leaves nothing behind. Because a holder unlinks
+    /// the file before releasing it, a new holder only counts once the file it locked is
+    /// still the one at the path; otherwise it locked an orphan and tries again.
+    pub fn lock(&self) -> Result<Lock> {
+        for _ in 0..8 {
+            validate_file(&self.lock)?;
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&self.lock)?;
+            FileExt::try_lock_exclusive(&file).context("destination is in use")?;
+            if !still_linked(&file, &self.lock)? {
+                continue;
+            }
+            for path in [&self.part, &self.checkpoint, &self.next] {
+                validate_file(path)?;
+            }
+            return Ok(Lock {
+                _file: file,
+                path: self.lock.clone(),
+            });
         }
-        Ok(lock)
+        anyhow::bail!("destination lock keeps changing hands")
     }
 
     pub async fn ensure_space(&self, length: u64, retain_staging: bool) -> Result<()> {
@@ -177,6 +190,37 @@ impl Paths {
         let _ = &self.parent;
         Ok(())
     }
+}
+
+pub struct Lock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Unlink while still holding the lock; the handle closes after this.
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn still_linked(file: &File, path: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata()?;
+    match std::fs::symlink_metadata(path) {
+        Ok(current) => Ok(current.dev() == held.dev() && current.ino() == held.ino()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Windows keeps the lock file (it can't be unlinked while open), so it never changes
+/// hands underneath a holder.
+#[cfg(not(unix))]
+fn still_linked(_file: &File, _path: &Path) -> Result<bool> {
+    Ok(true)
 }
 
 fn validate_file(path: &Path) -> Result<()> {

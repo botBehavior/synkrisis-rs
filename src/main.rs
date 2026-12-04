@@ -222,6 +222,11 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
             transfer,
         } => {
             let engine = transfer.engine()?;
+            if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .with_context(|| format!("create {}", parent.display()))?;
+            }
             let mut job = Job {
                 sources: url.into_iter().chain(mirrors).collect(),
                 destination: output,
@@ -255,6 +260,9 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
                 .read_to_string(&mut content)
                 .await?;
             ensure!(content.len() as u64 <= maximum, "manifest exceeds 16 MiB");
+            tokio::fs::create_dir_all(&output_dir)
+                .await
+                .with_context(|| format!("create {}", output_dir.display()))?;
             let root = tokio::fs::canonicalize(output_dir)
                 .await
                 .context("batch output directory")?;

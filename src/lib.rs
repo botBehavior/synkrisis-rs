@@ -338,10 +338,37 @@ impl Engine {
         let state = checkpoint::Paths::new(&job.destination)?;
         let _lock = state.lock()?;
         match tokio::fs::symlink_metadata(&job.destination).await {
+            Ok(existing) if existing.file_type().is_file() && !has_integrity => {
+                // Nothing to verify against: keep the file when the source reports the
+                // same length, and never overwrite it otherwise.
+                let bytes = existing.len();
+                let length = match job.length {
+                    Some(length) => Some(length),
+                    None => self.source_length(&job, &transfer).await?,
+                };
+                ensure!(
+                    length == Some(bytes),
+                    "destination exists, has no digest to verify it, and {}; remove it to fetch again",
+                    match length {
+                        Some(length) => format!("is {bytes} bytes where the source has {length}"),
+                        None => "the source does not report a length".to_owned(),
+                    }
+                );
+                transfer.notify(Phase::Verifying, bytes, bytes, Some(bytes));
+                return Ok(Receipt {
+                    bytes,
+                    reused_bytes: bytes,
+                    sha256_verified: false,
+                    piece_hashes_verified: false,
+                    peer_bytes: 0,
+                    uploaded_bytes: 0,
+                    sources: Vec::new(),
+                });
+            }
             Ok(existing) => {
                 ensure!(
-                    existing.file_type().is_file() && has_integrity,
-                    "destination exists and cannot be verified safely"
+                    existing.file_type().is_file(),
+                    "destination exists and is not a regular file"
                 );
                 let bytes = existing.len();
                 ensure!(
@@ -440,6 +467,27 @@ impl Engine {
             }
         }
         Err(error.context("no eligible transfer source")?)
+    }
+
+    /// The length the first answering source reports, for an existing destination with no
+    /// digest. A source that only streams whole files reports none.
+    async fn source_length(&self, job: &Job, transfer: &Transfer<'_>) -> Result<Option<u64>> {
+        let mut last = None;
+        for source in &job.sources {
+            match transfer
+                .wait(http::probe(&self.http, source.clone(), None))
+                .await
+            {
+                Ok(http::Probe::Range(source)) => return Ok(Some(source.length)),
+                Ok(http::Probe::Whole) => return Ok(None),
+                Err(error) if error.is::<Cancelled>() => return Err(error),
+                Err(error) => last = Some(error),
+            }
+        }
+        match last {
+            Some(error) => Err(error.context("probe the source for an existing destination")),
+            None => Ok(None),
+        }
     }
 
     async fn whole(

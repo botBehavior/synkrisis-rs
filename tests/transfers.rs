@@ -295,6 +295,86 @@ async fn skips_a_throttled_source_without_waiting_when_a_mirror_serves() {
 }
 
 #[tokio::test]
+async fn a_finished_transfer_leaves_no_sidecars() {
+    let scratch = Scratch::new();
+    let destination = scratch.0.join("artifact");
+    let fixture = Fixture::new(true);
+    engine()
+        .fetch(job(&fixture, destination.clone()))
+        .await
+        .unwrap();
+    let names: Vec<_> = fs::read_dir(&scratch.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["artifact"]);
+}
+
+#[tokio::test]
+async fn keeps_an_unhashed_existing_file_whose_length_matches_the_source() {
+    let scratch = Scratch::new();
+    let destination = scratch.0.join("artifact");
+    fs::write(&destination, DATA).unwrap();
+    let fixture = Fixture::new(true);
+    let mut job = job(&fixture, destination.clone());
+    job.sha256 = None;
+    job.length = None;
+    let receipt = engine().fetch(job).await.unwrap();
+    assert_eq!(receipt.reused_bytes, DATA.len() as u64);
+    assert!(!receipt.sha256_verified);
+    // Only the length probe reached the source; no piece was fetched.
+    assert_eq!(*fixture.requests.lock().unwrap(), [(0, 0)]);
+}
+
+#[tokio::test]
+async fn never_overwrites_an_unhashed_existing_file_of_another_length() {
+    let scratch = Scratch::new();
+    let destination = scratch.0.join("artifact");
+    fs::write(&destination, b"older").unwrap();
+    let fixture = Fixture::new(true);
+    let mut job = job(&fixture, destination.clone());
+    job.sha256 = None;
+    job.length = None;
+    let error = engine().fetch(job).await.unwrap_err();
+    assert!(format!("{error:#}").contains("remove it to fetch again"));
+    assert_eq!(fs::read(&destination).unwrap(), b"older");
+}
+
+#[test]
+fn cli_creates_missing_destination_directories() {
+    let scratch = Scratch::new();
+    let fixture = Fixture::new(true);
+    let nested = scratch.0.join("a/b/artifact");
+    let status = cli()
+        .args(["fetch", fixture.url.as_str(), "--piece-bytes", "8", "-o"])
+        .arg(&nested)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read(&nested).unwrap(), DATA);
+
+    let manifest = scratch.0.join("manifest.json");
+    fs::write(
+        &manifest,
+        serde_json::json!({"version": 1, "jobs": [{"path": "x/artifact", "sources": [fixture.url.as_str()]}]})
+            .to_string(),
+    )
+    .unwrap();
+    let status = cli()
+        .args(["batch", "--piece-bytes", "8"])
+        .arg(&manifest)
+        .arg("-o")
+        .arg(scratch.0.join("fresh/dir"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        fs::read(scratch.0.join("fresh/dir/x/artifact")).unwrap(),
+        DATA
+    );
+}
+
+#[tokio::test]
 async fn rejects_an_incorrect_digest_without_publishing() {
     let scratch = Scratch::new();
     let destination = scratch.0.join("artifact");
