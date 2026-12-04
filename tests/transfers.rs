@@ -213,6 +213,67 @@ async fn reuses_durable_ranges_after_a_failed_attempt() {
     assert!(!fixture.requests.lock().unwrap().contains(&(0, 7)));
 }
 
+/// Redirects every request to `target` with a fresh signature in the query, the way a
+/// hub resolver hands out signed CDN URLs.
+fn signing_redirector(target: reqwest::Url) -> (reqwest::Url, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/resolve", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    thread::spawn(move || {
+        let mut signature = 0u64;
+        while !stopped.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    signature += 1;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 302 Found\r\nLocation: {target}?sig={signature}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+                Err(_) => thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    });
+    (url, stop)
+}
+
+#[tokio::test]
+async fn resumes_an_unhashed_fetch_behind_a_re_signing_redirect() {
+    let scratch = Scratch::new();
+    let destination = scratch.0.join("artifact");
+    let fixture = Fixture::new(true);
+    let (resolver, stop) = signing_redirector(fixture.url.clone());
+    let unhashed = || Job {
+        sources: vec![resolver.clone()],
+        destination: destination.clone(),
+        length: None,
+        pieces: None,
+        peer: synkrisis::peer::Config::default(),
+        sha256: None,
+    };
+    fixture
+        .fail_after_first_piece
+        .store(true, Ordering::Relaxed);
+    assert!(engine().fetch(unhashed()).await.is_err());
+    fixture
+        .fail_after_first_piece
+        .store(false, Ordering::Relaxed);
+    let receipt = engine().fetch(unhashed()).await.unwrap();
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(receipt.reused_bytes, 8);
+    assert_eq!(fs::read(destination).unwrap(), DATA);
+}
+
 #[tokio::test]
 async fn falls_back_to_whole_file_streaming() {
     let scratch = Scratch::new();
@@ -386,11 +447,72 @@ async fn rejects_an_incorrect_digest_without_publishing() {
     assert!(!destination.exists());
 }
 
-fn cli() -> std::process::Command {
+/// The CLI with a private profile, so test runs never land in the real live status.
+struct Cli {
+    command: std::process::Command,
+    state: Scratch,
+}
+
+impl std::ops::Deref for Cli {
+    type Target = std::process::Command;
+    fn deref(&self) -> &Self::Target {
+        &self.command
+    }
+}
+
+impl std::ops::DerefMut for Cli {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.command
+    }
+}
+
+fn cli() -> Cli {
     let executable = std::env::var_os("SYNKRISIS_TEST_BINARY")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_synkrisis")));
-    std::process::Command::new(executable)
+    let state = Scratch::new();
+    let mut command = std::process::Command::new(executable);
+    command.env("SYNKRISIS_STATE_DIR", &state.0);
+    Cli { command, state }
+}
+
+impl Cli {
+    /// Another invocation on the same profile.
+    fn again(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(self.command.get_program());
+        command.env("SYNKRISIS_STATE_DIR", &self.state.0);
+        command
+    }
+}
+
+#[test]
+fn status_lists_a_finished_cli_fetch() {
+    let scratch = Scratch::new();
+    let fixture = Fixture::new(true);
+    let mut fetch = cli();
+    let fetched = fetch
+        .args(["fetch", fixture.url.as_str(), "--piece-bytes", "8", "-o"])
+        .arg(scratch.0.join("artifact"))
+        .status()
+        .unwrap();
+    assert!(fetched.success());
+    let output = fetch.again().args(["status", "--json"]).output().unwrap();
+    assert!(output.status.success());
+    let runs: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let run = &runs[0];
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    assert_eq!(run["name"], "artifact");
+    assert_eq!(run["finished"], true);
+    assert_eq!(run["interrupted"], false);
+    assert_eq!(run["jobs"][0]["state"], "done");
+    assert_eq!(run["jobs"][0]["bytes"], DATA.len());
+    assert_eq!(run["jobs"][0]["verified"], false);
+    let text = fetch.again().output().unwrap();
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .starts_with("+ artifact")
+    );
 }
 
 #[test]

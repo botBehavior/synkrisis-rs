@@ -58,7 +58,9 @@ pub struct Source {
     pub url: Url,
     pub length: u64,
     pub etag: Option<HeaderValue>,
-    final_url: [u8; 32],
+    /// The redirect target without its query or fragment. Signed CDN URLs change their
+    /// query on every request; the object they point at doesn't.
+    final_object: [u8; 32],
     /// The URL the last successful range request ended at after redirects, reused for
     /// `RESOLVED_TTL` so pieces go straight to the CDN instead of through the resolver.
     resolved: Mutex<Option<(Url, Instant)>>,
@@ -94,13 +96,20 @@ impl Source {
         let mut hasher = Sha256::new();
         hasher.update(self.url.as_str());
         hasher.update([0]);
-        hasher.update(self.final_url);
+        hasher.update(self.final_object);
         hasher.update([0]);
         if let Some(etag) = &self.etag {
             hasher.update(etag.as_bytes());
         }
         format!("source:{:x}", hasher.finalize())
     }
+}
+
+fn object_digest(url: &Url) -> [u8; 32] {
+    let mut object = url.clone();
+    object.set_query(None);
+    object.set_fragment(None);
+    Sha256::digest(object.as_str()).into()
 }
 
 pub fn check_encoding(headers: &HeaderMap) -> Result<()> {
@@ -161,7 +170,7 @@ async fn probe_once(http: &Http, url: Url, expected: Option<u64>) -> Result<Prob
                 url,
                 length,
                 etag,
-                final_url: Sha256::digest(response.url().as_str()).into(),
+                final_object: object_digest(response.url()),
                 resolved: Mutex::new(resolved),
             }))
         }
@@ -275,8 +284,7 @@ async fn fetch_piece(
         return Err(Throttled(response.status()).into());
     }
     ensure!(
-        !pin_source
-            || <[u8; 32]>::from(Sha256::digest(response.url().as_str())) == source.final_url,
+        !pin_source || object_digest(response.url()) == source.final_object,
         "source redirected to a different representation"
     );
     if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {

@@ -7,6 +7,7 @@ pub use network::Network;
 pub mod manifest;
 pub mod peer;
 pub mod queue;
+pub mod runs;
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream};

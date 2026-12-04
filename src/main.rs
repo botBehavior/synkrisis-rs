@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -12,15 +12,19 @@ use reqwest::Url;
 use synkrisis::{
     CancellationToken, Engine, Job, Options, Progress, Receipt,
     control::{self, Operation},
-    manifest,
+    manifest, runs,
 };
 use tokio::io::AsyncReadExt;
 
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Profile directory for live status and the desktop queue.
+    #[arg(long, global = true, env = "SYNKRISIS_STATE_DIR")]
+    state_dir: Option<PathBuf>,
+    /// With no command: what is transferring now and what finished recently.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Args)]
@@ -96,10 +100,13 @@ enum Command {
         #[command(flatten)]
         transfer: TransferOptions,
     },
+    /// What is transferring now and what finished recently (same as no command).
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect or control a running desktop queue, if enabled in its settings.
     Desktop {
-        #[arg(long, global = true)]
-        state_dir: Option<PathBuf>,
         #[command(subcommand)]
         action: DesktopAction,
     },
@@ -192,12 +199,14 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
-    match cli.command {
-        Command::Desktop { state_dir, action } => {
-            let root = match state_dir {
-                Some(root) => root,
-                None => control::default_state_dir()?,
-            };
+    let state = match cli.state_dir {
+        Some(root) => root,
+        None => control::default_state_dir()?,
+    };
+    match cli.command.unwrap_or(Command::Status { json: false }) {
+        Command::Status { json } => status(&state, json)?,
+        Command::Desktop { action } => {
+            let root = state;
             // A relative CLI destination belongs to the invoking directory,
             // even when the desktop worker was launched elsewhere.
             let mut operation = Operation::from(action);
@@ -238,11 +247,19 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
             if let Some(path) = peer_profile {
                 synkrisis::peer::Profile::read(&path)?.apply(&mut job)?;
             }
-            let printer = progress_printer(transfer.progress, 1);
-            let receipt = engine
+            let name = job.destination.file_name().map_or_else(
+                || "fetch".into(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let recorder = recorder(&state, name, std::slice::from_ref(&job));
+            let printer = progress_printer(transfer.progress, 1, recorder.as_ref());
+            let result = engine
                 .fetch_with(job, stop, transfer.requests, &printer)
-                .await?;
-            report(&receipt, transfer.json)?;
+                .await;
+            if let Some(recorder) = &recorder {
+                recorder.finished(0, &result);
+            }
+            report(&result?, transfer.json)?;
         }
         Command::Batch {
             input,
@@ -254,7 +271,7 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
             let engine = transfer.engine()?;
             let maximum = 16 * 1024 * 1024;
             let mut content = String::new();
-            tokio::fs::File::open(input)
+            tokio::fs::File::open(&input)
                 .await?
                 .take(maximum + 1)
                 .read_to_string(&mut content)
@@ -267,6 +284,12 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
                 .await
                 .context("batch output directory")?;
             let jobs = manifest::parse(&content, &root, format)?;
+            let name = input.file_name().map_or_else(
+                || "batch".into(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let recorder = recorder(&state, name, &jobs);
+            let recorder = recorder.as_ref();
             let mut failed = 0;
             let jobs_at_once = usize::from(max_jobs).min(jobs.len()).min(transfer.requests);
             let pieces_at_once = transfer.requests.div_ceil(jobs_at_once);
@@ -279,7 +302,7 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
                             return Err(synkrisis::Cancelled.into());
                         }
                         manifest::prepare_parent(root, &job.destination)?;
-                        let printer = progress_printer(transfer.progress, index + 1);
+                        let printer = progress_printer(transfer.progress, index + 1, recorder);
                         engine.fetch_with(job, stop, pieces_at_once, &printer).await
                     }
                     .await;
@@ -287,6 +310,9 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
                 })
                 .buffer_unordered(jobs_at_once);
             while let Some((index, result)) = running.next().await {
+                if let Some(recorder) = recorder {
+                    recorder.finished(index, &result);
+                }
                 match result {
                     Ok(receipt) if transfer.json => println!(
                         "{}",
@@ -318,9 +344,22 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
     Ok(())
 }
 
-fn progress_printer(enabled: bool, job: usize) -> impl Fn(Progress) + Send + Sync {
+fn recorder(state: &Path, name: String, jobs: &[Job]) -> Option<runs::Recorder> {
+    runs::Recorder::start(state, name, jobs)
+        .inspect_err(|error| eprintln!("synkrisis: live status unavailable: {error:#}"))
+        .ok()
+}
+
+fn progress_printer(
+    enabled: bool,
+    job: usize,
+    recorder: Option<&runs::Recorder>,
+) -> impl Fn(Progress) + Send + Sync {
     let announced = AtomicBool::new(false);
     move |progress| {
+        if let Some(recorder) = recorder {
+            recorder.progress(job - 1, &progress);
+        }
         if let Some(address) = progress.peer_listener
             && !announced.swap(true, Ordering::Relaxed)
         {
@@ -363,4 +402,118 @@ fn report(receipt: &Receipt, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn status(state: &Path, json: bool) -> Result<()> {
+    let runs = runs::list(state)?;
+    if json {
+        let value: Vec<_> = runs
+            .iter()
+            .map(|listed| {
+                let mut value = serde_json::to_value(&listed.run).unwrap_or_default();
+                value["interrupted"] = listed.interrupted.into();
+                value
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&value)?);
+        return Ok(());
+    }
+    if runs.is_empty() {
+        println!("Nothing transferring, and nothing finished in the last day.");
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    for listed in &runs {
+        let run = &listed.run;
+        let failed = run
+            .jobs
+            .iter()
+            .filter(|job| job.state == runs::State::Failed)
+            .count();
+        let done = run
+            .jobs
+            .iter()
+            .filter(|job| job.state == runs::State::Done)
+            .count();
+        let (mark, state) = if listed.interrupted {
+            ("!", "interrupted".to_owned())
+        } else if !run.finished {
+            ("~", "running".to_owned())
+        } else if failed > 0 {
+            ("x", format!("{failed} failed"))
+        } else if done == run.jobs.len() {
+            ("+", "done".to_owned())
+        } else {
+            ("-", "stopped".to_owned())
+        };
+        let files = if run.jobs.len() == 1 {
+            String::new()
+        } else {
+            format!(" ({done}/{} files)", run.jobs.len())
+        };
+        let amount = match run.total() {
+            Some(total) if total > 0 => format!(
+                "{} / {}  {:>3}%",
+                human(run.bytes()),
+                human(total),
+                run.bytes() * 100 / total
+            ),
+            _ => human(run.bytes()),
+        };
+        let mut line = format!("{mark} {}{files}  {amount}  {state}", run.name);
+        if !run.finished && !listed.interrupted {
+            let rate = run.bytes_per_second();
+            line += &format!("  {}/s", human(rate));
+            if let Some(total) = run.total()
+                && rate > 0
+            {
+                line += &format!(
+                    "  eta {}",
+                    duration(total.saturating_sub(run.bytes()) / rate)
+                );
+            }
+        } else {
+            line += &format!("  {} ago", duration(now.saturating_sub(run.updated)));
+        }
+        println!("{line}");
+        for job in run
+            .jobs
+            .iter()
+            .filter(|job| job.state == runs::State::Failed)
+        {
+            println!(
+                "    {}: {}",
+                job.destination.display(),
+                job.error.as_deref().unwrap_or("failed")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn duration(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60),
+        _ => format!("{}d", seconds / 86_400),
+    }
 }

@@ -8,7 +8,7 @@ description = "Resumable artifact transfers"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 bytes = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 fs2 = "0.4"
 getrandom = "0.4"
 interprocess = { version = "2.4", features = ["tokio"] }
