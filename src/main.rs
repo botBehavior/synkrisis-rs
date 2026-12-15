@@ -25,7 +25,9 @@ use tokio::io::AsyncReadExt;
     after_help = "WHAT is a Hugging Face repo (org/repo, org/repo@rev, hf:datasets/org/set) or any\n\
 huggingface.co link (repo page, /tree/, /blob/, /resolve/), a plain http(s) URL, or a\n\
 .json / .meta4 batch manifest. Arguments with * or ? are file patterns for repo pulls.\n\
-A repo lands in ./<repo>, a file in ./<file name>, unless WHERE says otherwise.\n\
+A repo lands in ./<repo>, a file in ./<file name>, unless WHERE says otherwise.\
+magnet: links and .torrent files run through the torrent engine, staged under the\n\
+state directory and delivered through the safe-file gate.\n\
 With nothing at all, shows what is transferring now and what finished recently."
 )]
 struct Cli {
@@ -286,6 +288,26 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
             peer_profile,
             transfer,
         } => {
+            if let Some(url) = url.as_ref().filter(|url| synkrisis::torrent::source_url(url).is_some())
+            {
+                let what = synkrisis::torrent::source_url(url).unwrap_or_default();
+                ensure!(mirrors.is_empty(), "mirrors only apply to http fetches");
+                ensure!(
+                    sha256.is_none() && length.is_none() && peer_profile.is_none(),
+                    "the torrent engine ignores --sha256, --length and --peer-profile"
+                );
+                if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .with_context(|| format!("create {}", parent.display()))?;
+                }
+                let name = output.file_name().map_or_else(
+                    || "torrent".into(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                torrent_live(&what, output, &state, &transfer, name, stop).await?;
+                return Ok(());
+            }
             let engine = transfer.engine()?;
             if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
                 tokio::fs::create_dir_all(parent)
@@ -406,6 +428,13 @@ async fn simple(
     }
     let into_directory =
         |path: &Path| path.is_dir() || path.as_os_str().to_string_lossy().ends_with('/');
+
+    // Magnets and .torrent files run through the torrent engine.
+    if synkrisis::torrent::is_torrent(&what) {
+        ensure!(include.is_empty(), "patterns only apply to repo pulls");
+        return torrent_simple(&what, destination, into_directory, transfer, state, dry_run, stop)
+            .await;
+    }
 
     // A manifest on disk runs as a batch.
     let local = Path::new(&what);
@@ -694,6 +723,143 @@ async fn plain(
     )
     .await
     .map(drop)
+}
+
+/// `synkrisis "<magnet>" /dest/` or `synkrisis file.torrent /dest/`: plan, show,
+/// then run through the torrent engine under the live-line pattern.
+#[allow(clippy::too_many_arguments)]
+async fn torrent_simple(
+    what: &str,
+    destination: Option<PathBuf>,
+    into_directory: impl Fn(&Path) -> bool,
+    transfer: TransferOptions,
+    state: &Path,
+    dry_run: bool,
+    stop: &CancellationToken,
+) -> Result<()> {
+    let plan = synkrisis::torrent::plan(what).await?;
+    let fallback = plan
+        .info_hash
+        .as_deref()
+        .map(|hash| hash.chars().take(12).collect::<String>())
+        .unwrap_or_default();
+    let name = plan.name.clone().unwrap_or(fallback.clone());
+    if let Some(hash) = &plan.info_hash {
+        println!("{} ({hash})", name);
+    } else {
+        println!("{name}");
+    }
+    for tracker in &plan.trackers {
+        println!("  tracker {tracker}");
+    }
+    if plan.files.is_empty() {
+        println!("  (the file list resolves once peers answer; the link carries metadata)");
+    } else {
+        let shown = if plan.files.len() <= 20 || dry_run {
+            plan.files.len()
+        } else {
+            12
+        };
+        for (file, size) in &plan.files[..shown] {
+            println!("  {:<60} {:>10}", file, human(*size));
+        }
+        if shown < plan.files.len() {
+            println!("  … and {} more", plan.files.len() - shown);
+        }
+        println!(
+            "  {} file{}, {}",
+            plan.files.len(),
+            if plan.files.len() == 1 { "" } else { "s" },
+            human(plan.files.iter().map(|(_, size)| size).sum())
+        );
+    }
+    if dry_run {
+        return Ok(());
+    }
+    let target = destination.unwrap_or_else(|| PathBuf::from(&name));
+    if !into_directory(&target) && plan.files.len() > 1 {
+        eprintln!("synkrisis: {} names more than one file; using it as a directory", target.display());
+    }
+    eprintln!("{} → {}", name, target.display());
+    torrent_live(what, target, state, &transfer, name, stop).await?;
+    Ok(())
+}
+
+/// Run one torrent download with the recorder and live line, then report the gate
+/// receipt the way other transfers report theirs.
+async fn torrent_live(
+    what: &str,
+    destination: PathBuf,
+    state: &Path,
+    transfer: &TransferOptions,
+    name: String,
+    stop: &CancellationToken,
+) -> Result<synkrisis::gate::Receipt> {
+    use std::io::{IsTerminal, Write};
+    let job = Job {
+        sources: Vec::new(),
+        destination: destination.clone(),
+        length: None,
+        sha256: None,
+        pieces: None,
+        peer: Default::default(),
+    };
+    let recorder = recorder(state, name.clone(), std::slice::from_ref(&job));
+    let live = std::io::stderr().is_terminal() && !transfer.json;
+    let started = std::time::Instant::now();
+    let printer = progress_printer(transfer.progress, 1, recorder.as_ref());
+    let work = synkrisis::torrent::fetch(what, destination, state, stop, &printer);
+    tokio::pin!(work);
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let result = loop {
+        tokio::select! {
+            result = &mut work => break result,
+            _ = tick.tick() => {
+                if live && let Some(recorder) = &recorder {
+                    let run = recorder.snapshot();
+                    let mut stderr = std::io::stderr();
+                    let _ = write!(stderr, "\r\x1b[2K  {}", progress_text(&run));
+                    let _ = stderr.flush();
+                }
+            }
+        }
+    };
+    if live {
+        eprint!("\r\x1b[2K");
+    }
+    let receipt = result?;
+    if let Some(recorder) = &recorder {
+        let ok = Receipt {
+            bytes: receipt.files.iter().map(|file| file.bytes).sum(),
+            reused_bytes: 0,
+            sha256_verified: true,
+            piece_hashes_verified: true,
+            peer_bytes: 0,
+            uploaded_bytes: 0,
+            sources: Vec::new(),
+        };
+        recorder.finished(0, &Ok(ok));
+    }
+    let bytes: u64 = receipt.files.iter().map(|file| file.bytes).sum();
+    let seconds = started.elapsed().as_secs_f64().max(0.001);
+    if transfer.json {
+        println!("{}", serde_json::to_string(&receipt)?);
+    } else {
+        println!(
+            "Done: {} in {} ({}/s), {} file{} gated",
+            human(bytes),
+            duration(started.elapsed().as_secs()),
+            human((bytes as f64 / seconds) as u64),
+            receipt.files.len(),
+            if receipt.files.len() == 1 { "" } else { "s" }
+        );
+        for file in &receipt.files {
+            for warning in &file.warnings {
+                println!("  ! {}: {warning}", file.name);
+            }
+        }
+    }
+    Ok(receipt)
 }
 
 /// Run jobs with live status, a one-line progress display on a terminal, and a summary.

@@ -1,5 +1,6 @@
 mod checkpoint;
 pub mod control;
+pub mod gate;
 mod http;
 mod http_budget;
 pub mod hub;
@@ -9,6 +10,7 @@ pub mod manifest;
 pub mod peer;
 pub mod queue;
 pub mod runs;
+pub mod torrent;
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream};
