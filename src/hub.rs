@@ -226,6 +226,15 @@ struct Lfs {
     size: u64,
 }
 
+/// The Hugging Face token belongs to huggingface.co, or to the hub named by `HF_ENDPOINT`.
+/// Mirrors and other registries never see it, even when they answer the same API.
+fn takes_token(endpoint: &Url, chosen: Option<&Url>) -> bool {
+    endpoint.scheme() == "https"
+        && (endpoint.host_str() == Some("huggingface.co")
+            && endpoint.port_or_known_default() == Some(443)
+            || chosen.is_some_and(|chosen| chosen.origin() == endpoint.origin()))
+}
+
 pub struct Hub {
     client: Client,
     endpoint: Url,
@@ -235,7 +244,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(endpoint: Url) -> Result<Self> {
         let token = match token() {
-            Some(token) if endpoint.scheme() == "https" => {
+            Some(token) if takes_token(&endpoint, self::endpoint().ok().as_ref()) => {
                 let mut value = HeaderValue::try_from(format!("Bearer {token}"))
                     .context("HF_TOKEN contains invalid characters")?;
                 value.set_sensitive(true);
@@ -510,6 +519,38 @@ mod tests {
 
     fn hub() -> Url {
         "https://huggingface.co".parse().unwrap()
+    }
+
+    #[test]
+    fn the_token_stays_with_the_hub_it_belongs_to() {
+        let url = |s: &str| s.parse::<Url>().unwrap();
+        let hub = url("https://huggingface.co");
+        assert!(takes_token(&hub, Some(&hub)));
+        assert!(takes_token(&hub, None));
+        // Every other registry that ships, and lookalikes.
+        for entry in crate::registry::RegistryConfig::default().registries {
+            let own = entry.name == "huggingface";
+            assert_eq!(
+                takes_token(&url(&entry.endpoint), Some(&hub)),
+                own,
+                "{}",
+                entry.name
+            );
+        }
+        for other in [
+            "http://huggingface.co",
+            "https://huggingface.co:8443",
+            "https://huggingface.co.example.org",
+        ] {
+            assert!(!takes_token(&url(other), Some(&hub)), "{other}");
+        }
+        // Someone who names their own hub means it.
+        let own = url("https://hub.example.org");
+        assert!(takes_token(&own, Some(&own)));
+        assert!(!takes_token(
+            &url("http://hub.example.org"),
+            Some(&url("http://hub.example.org"))
+        ));
     }
 
     #[test]

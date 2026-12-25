@@ -2,7 +2,8 @@
 name = "synkrisis"
 version = "0.1.0"
 edition = "2024"
-description = "Resumable artifact transfers"
+description = "Find, download, keep and share large files and open models"
+repository = "https://github.com/botBehavior/synkrisis-rs"
 
 [dependencies]
 anyhow = "1"
@@ -14,7 +15,7 @@ getrandom = "0.4"
 interprocess = { version = "2.4", features = ["tokio"] }
 futures-util = "0.3"
 httpdate = "1"
-quick-xml = { version = "0.39", features = ["serialize"] }
+quick-xml = { version = "0.41", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -25,7 +25,7 @@ use tokio::io::AsyncReadExt;
     after_help = "WHAT is a Hugging Face repo (org/repo, org/repo@rev, hf:datasets/org/set) or any\n\
 huggingface.co link (repo page, /tree/, /blob/, /resolve/), a plain http(s) URL, or a\n\
 .json / .meta4 batch manifest. Arguments with * or ? are file patterns for repo pulls.\n\
-A repo lands in ./<repo>, a file in ./<file name>, unless WHERE says otherwise.\
+A repo lands in ./<repo>, a file in ./<file name>, unless WHERE says otherwise.\n\
 magnet: links and .torrent files run through the torrent engine, staged under the\n\
 state directory and delivered through the safe-file gate.\n\
 With nothing at all, shows what is transferring now and what finished recently."
