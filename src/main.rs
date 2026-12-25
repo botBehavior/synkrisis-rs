@@ -12,7 +12,7 @@ use reqwest::Url;
 use synkrisis::{
     CancellationToken, Engine, Job, Options, Progress, Receipt,
     control::{self, Operation},
-    hub, manifest, runs,
+    hub, manifest, runs, sharing,
 };
 use tokio::io::AsyncReadExt;
 
@@ -57,6 +57,24 @@ struct Simple {
     /// Files fetched at once.
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=128))]
     jobs: u16,
+    /// Preferred configured registry for repo pulls (e.g. huggingface, openface).
+    #[arg(long, value_name = "NAME")]
+    registry: Option<String>,
+    /// Keep seeding after a torrent download finishes.
+    #[arg(long)]
+    seed: bool,
+    /// Stop seeding after this many seconds.
+    #[arg(long, value_name = "SECONDS")]
+    seed_seconds: Option<u64>,
+    /// Stop seeding after uploading this ratio in thousandths (1000 = 1.0x).
+    #[arg(long, value_name = "MILLI")]
+    seed_ratio_milli: Option<u64>,
+    /// Torrent upload rate cap in bytes per second.
+    #[arg(long, value_name = "BYTES_PER_SECOND")]
+    upload_limit: Option<u64>,
+    /// TCP port for incoming BitTorrent peers (0 = ephemeral).
+    #[arg(long, value_name = "PORT")]
+    listen_port: Option<u16>,
     #[command(flatten)]
     transfer: TransferOptions,
 }
@@ -156,12 +174,83 @@ enum Command {
     Status {
         #[arg(long)]
         json: bool,
+        /// Include full per-file failure reports.
+        #[arg(long, conflicts_with = "json")]
+        errors: bool,
     },
     /// Inspect or control a running desktop queue, if enabled in its settings.
     Desktop {
         #[command(subcommand)]
         action: DesktopAction,
     },
+    /// Compare every known copy of an artifact. With no name, list what is known.
+    Compare {
+        /// A name, org/repo, folder, .torrent, magnet or info hash.
+        what: Option<String>,
+        /// Read your copy and hash it, so matches can be proven.
+        #[arg(long)]
+        read: bool,
+        /// Ask your enabled discovery sources. Sends them the artifact's name.
+        #[arg(long)]
+        ask: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List running local seed workers.
+    Shares,
+    /// Request a graceful stop by full torrent info hash.
+    StopSeed { hash: String },
+    /// Seed an existing local directory against a .torrent file, magnet link, or info hash.
+    Seed {
+        /// Keep the worker running after closing this terminal.
+        #[arg(long)]
+        background: bool,
+        /// Restrict the listener to localhost, without trackers, LAN discovery or DHT.
+        #[arg(long)]
+        loopback: bool,
+        what: String,
+        directory: PathBuf,
+        #[arg(long, value_name = "SECONDS")]
+        seed_seconds: Option<u64>,
+        #[arg(long, value_name = "MILLI")]
+        seed_ratio_milli: Option<u64>,
+        #[arg(long, value_name = "BYTES_PER_SECOND")]
+        upload_limit: Option<u64>,
+        #[arg(long, value_name = "PORT")]
+        listen_port: Option<u16>,
+    },
+    /// Create a .torrent file and magnet link from a local directory using open trackers.
+    CreateTorrent {
+        directory: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long = "tracker")]
+        trackers: Vec<String>,
+        #[arg(long)]
+        piece_bytes: Option<u32>,
+    },
+    /// Inspect or configure open model registries (huggingface, openface, huggingbay, pirateface, nostrface).
+    Registry {
+        #[command(subcommand)]
+        action: RegistryAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum RegistryAction {
+    /// List configured registries and default seeding policy.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a registry provider.
+    Enable { name: String },
+    /// Disable a registry provider.
+    Disable { name: String },
+    /// Set a custom HTTP(S) endpoint URL for a registry.
+    SetEndpoint { name: String, url: String },
 }
 
 #[derive(Subcommand)]
@@ -255,14 +344,312 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
         Some(root) => root,
         None => control::default_state_dir()?,
     };
+    // Keep CLI-first profiles compatible with the desktop queue's privacy check.
+    if !state.exists()
+        && (cli.simple.what.is_some()
+            || matches!(
+                cli.command,
+                Some(
+                    Command::Seed { .. }
+                        | Command::CreateTorrent { .. }
+                        | Command::Registry { .. }
+                        | Command::Fetch { .. }
+                        | Command::Batch { .. }
+                )
+            ))
+    {
+        let mut create = std::fs::DirBuilder::new();
+        create.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            create.mode(0o700);
+        }
+        create.create(&state)?;
+    }
     let Some(command) = cli.command else {
         return match cli.simple.what.clone() {
             Some(what) => simple(cli.simple, what, &state, stop).await,
-            None => status(&state, false),
+            None => status(&state, false, false),
         };
     };
     match command {
-        Command::Status { json } => status(&state, json)?,
+        Command::Status { json, errors } => status(&state, json, errors)?,
+        Command::Compare {
+            what,
+            read,
+            ask,
+            json,
+        } => compare(&state, what, read, ask, json).await?,
+        Command::Shares => {
+            let shares = sharing::list(&state)?;
+            if shares.is_empty() {
+                println!("No local seed workers running");
+            }
+            for share in shares {
+                println!(
+                    "{}  {}  {}  {} uploaded  {}",
+                    share.hash,
+                    if share.ready { "Seeding" } else { "Starting" },
+                    if share.background {
+                        "background"
+                    } else {
+                        "foreground"
+                    },
+                    human(share.uploaded),
+                    share.directory.display()
+                );
+            }
+        }
+        Command::StopSeed { hash } => {
+            sharing::live(&state, &hash)?
+                .context("no live worker for this hash")?
+                .stop(&state)?;
+            println!("Stop requested for {hash}");
+        }
+        Command::Seed {
+            background,
+            loopback,
+            what,
+            directory,
+            seed_seconds,
+            seed_ratio_milli,
+            upload_limit,
+            listen_port,
+        } => {
+            let registry_cfg = synkrisis::registry::RegistryConfig::load(&state)?;
+            ensure!(directory.is_dir(), "expected a local directory");
+            ensure!(
+                !loopback || Path::new(&what).is_file(),
+                "loopback requires a local torrent file"
+            );
+            let hash = synkrisis::torrent::plan(&what)
+                .await?
+                .info_hash
+                .context("missing info hash")?;
+            if let Ok(expected) = std::env::var("SYNKRISIS_EXPECTED_HASH") {
+                ensure!(
+                    hash == expected,
+                    "metadata differs from the selected library entry"
+                );
+            }
+            let session = match std::env::var("SYNKRISIS_CHILD_SESSION") {
+                Ok(value) if background => {
+                    ensure!(
+                        value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "invalid session"
+                    );
+                    ensure!(
+                        std::env::var("SYNKRISIS_CHILD_HASH").ok().as_ref() == Some(&hash),
+                        "torrent changed during startup"
+                    );
+                    value
+                }
+                _ if background => return launch_seed(&state, &hash).await,
+                _ => sharing::nonce()?,
+            };
+            let owner = std::sync::Mutex::new(sharing::Owner::open(
+                &state,
+                sharing::Share {
+                    hash: hash.clone(),
+                    session,
+                    background,
+                    loopback,
+                    directory: directory.canonicalize()?,
+                    ready: false,
+                    uploaded: 0,
+                },
+            )?);
+            let mut seed_cfg = synkrisis::torrent::SeedConfig::from(&registry_cfg.seeding);
+            seed_cfg.loopback = loopback;
+            seed_cfg.expected_hash = Some(hash);
+            seed_cfg.seed_after = true;
+            if seed_seconds.is_some() {
+                seed_cfg.seed_seconds = seed_seconds;
+            }
+            if seed_ratio_milli.is_some() {
+                seed_cfg.seed_ratio_milli = seed_ratio_milli;
+            }
+            if upload_limit.is_some() {
+                seed_cfg.upload_bytes_per_second = upload_limit;
+            }
+            if listen_port.is_some() {
+                seed_cfg.listen_port = listen_port;
+            }
+            let name = directory
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "seed".to_owned());
+            let job = Job {
+                sources: Vec::new(),
+                destination: directory.clone(),
+                length: None,
+                sha256: None,
+                pieces: None,
+                peer: Default::default(),
+            };
+            let recorder = recorder(&state, format!("seed:{name}"), std::slice::from_ref(&job));
+            eprintln!("Seeding {} from {}", what, directory.display());
+            let failed = AtomicBool::new(false);
+            let report = |progress: Progress| {
+                if progress.phase == synkrisis::Phase::Seeding
+                    && owner
+                        .lock()
+                        .unwrap()
+                        .progress(progress.uploaded_bytes)
+                        .is_err()
+                {
+                    failed.store(true, Ordering::Relaxed);
+                    stop.cancel();
+                }
+                use std::io::{IsTerminal, Write};
+                if !background && std::io::stderr().is_terminal() {
+                    let _ = write!(
+                        std::io::stderr(),
+                        "\r  Seeding · {} uploaded",
+                        human(progress.uploaded_bytes)
+                    );
+                }
+                if let Some(recorder) = &recorder {
+                    recorder.progress(0, &progress);
+                }
+            };
+            let work = synkrisis::torrent::seed_existing(
+                &what, directory, &state, &seed_cfg, stop, &report,
+            );
+            tokio::pin!(work);
+            let uploaded = loop {
+                tokio::select! {
+                    result=&mut work=>match result {
+                        Ok(uploaded)=>break uploaded,
+                        Err(error)=>{
+                            if let Some(recorder)=&recorder {
+                                recorder.finished(0,&Err(anyhow::anyhow!("{error:#}")));
+                            }
+                            return Err(error);
+                        }
+                    },
+                    _=tokio::time::sleep(Duration::from_millis(200)), if !stop.is_cancelled()=>{
+                        if owner.lock().unwrap().stopping(){stop.cancel();}
+                    }
+                }
+            };
+            ensure!(
+                !failed.load(Ordering::Relaxed),
+                "could not update live seed status"
+            );
+            if let Some(recorder) = &recorder {
+                recorder.finished(
+                    0,
+                    &Ok(Receipt {
+                        bytes: 0,
+                        reused_bytes: 0,
+                        sha256_verified: false,
+                        piece_hashes_verified: true,
+                        peer_bytes: 0,
+                        uploaded_bytes: uploaded,
+                        sources: Vec::new(),
+                    }),
+                );
+            }
+            println!("Seeded {} total", human(uploaded));
+        }
+        Command::CreateTorrent {
+            directory,
+            output,
+            name,
+            trackers,
+            piece_bytes,
+        } => {
+            let output = output.unwrap_or_else(|| {
+                let mut path = directory.as_os_str().to_os_string();
+                path.push(".torrent");
+                PathBuf::from(path)
+            });
+            let created = synkrisis::torrent::create(
+                &directory,
+                &output,
+                name.as_deref(),
+                trackers,
+                piece_bytes,
+            )
+            .await?;
+            synkrisis::torrent::upsert_catalog(
+                &state,
+                synkrisis::torrent::TorrentRecord {
+                    name: name.unwrap_or_else(|| {
+                        directory
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "artifact".to_owned())
+                    }),
+                    info_hash: created.info_hash.clone(),
+                    magnet: created.magnet.clone(),
+                    torrent_path: Some(created.output.canonicalize()?),
+                    directory: directory.canonicalize()?,
+                    total_bytes: created.total_bytes,
+                    uploaded_bytes: 0,
+                    seeding: false,
+                    updated: 0,
+                },
+            )?;
+            println!("torrent: {}", created.output.display());
+            println!(
+                "size:    {} (piece {})",
+                human(created.total_bytes),
+                human(created.piece_bytes as u64)
+            );
+            println!("hash:    {}", created.info_hash);
+            println!("magnet:  {}", created.magnet);
+        }
+        Command::Registry { action } => {
+            let mut cfg = synkrisis::registry::RegistryConfig::load(&state)?;
+            match action {
+                RegistryAction::List { json } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&cfg)?);
+                    } else {
+                        for entry in &cfg.registries {
+                            let status = if entry.enabled {
+                                "enabled "
+                            } else {
+                                "disabled"
+                            };
+                            println!(
+                                "{:<12} [{}] {:<10} {}",
+                                entry.name,
+                                status,
+                                entry.kind.label(),
+                                entry.endpoint
+                            );
+                        }
+                        println!(
+                            "seeding: enabled={} seed_seconds={:?} ratio_milli={:?} upload_bps={:?} listen_port={:?}",
+                            cfg.seeding.enabled,
+                            cfg.seeding.seed_seconds,
+                            cfg.seeding.seed_ratio_milli,
+                            cfg.seeding.upload_bytes_per_second,
+                            cfg.seeding.listen_port
+                        );
+                    }
+                }
+                RegistryAction::Enable { name } => {
+                    cfg.set_enabled(&name, true)?;
+                    cfg.save(&state)?;
+                    println!("enabled registry {name}");
+                }
+                RegistryAction::Disable { name } => {
+                    cfg.set_enabled(&name, false)?;
+                    cfg.save(&state)?;
+                    println!("disabled registry {name}");
+                }
+                RegistryAction::SetEndpoint { name, url } => {
+                    cfg.set_endpoint(&name, &url)?;
+                    cfg.save(&state)?;
+                    println!("updated {name} endpoint to {url}");
+                }
+            }
+        }
         Command::Desktop { action } => {
             let root = state;
             // A relative CLI destination belongs to the invoking directory,
@@ -288,7 +675,9 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
             peer_profile,
             transfer,
         } => {
-            if let Some(url) = url.as_ref().filter(|url| synkrisis::torrent::source_url(url).is_some())
+            if let Some(url) = url
+                .as_ref()
+                .filter(|url| synkrisis::torrent::source_url(url).is_some())
             {
                 let what = synkrisis::torrent::source_url(url).unwrap_or_default();
                 ensure!(mirrors.is_empty(), "mirrors only apply to http fetches");
@@ -305,7 +694,16 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
                     || "torrent".into(),
                     |name| name.to_string_lossy().into_owned(),
                 );
-                torrent_live(&what, output, &state, &transfer, name, stop).await?;
+                torrent_live(
+                    &what,
+                    output,
+                    &state,
+                    &transfer,
+                    name,
+                    &synkrisis::torrent::SeedConfig::default(),
+                    stop,
+                )
+                .await?;
                 return Ok(());
             }
             let engine = transfer.engine()?;
@@ -410,10 +808,33 @@ async fn simple(
         mut include,
         dry_run,
         jobs: max_jobs,
+        registry,
+        seed,
+        seed_seconds,
+        seed_ratio_milli,
+        upload_limit,
+        listen_port,
         transfer,
         ..
     } = arguments;
     let transfer = transfer.defaults(16);
+    let registry_cfg = synkrisis::registry::RegistryConfig::load(state)?;
+    let mut seed_cfg = synkrisis::torrent::SeedConfig::from(&registry_cfg.seeding);
+    if seed {
+        seed_cfg.seed_after = true;
+    }
+    if seed_seconds.is_some() {
+        seed_cfg.seed_seconds = seed_seconds;
+    }
+    if seed_ratio_milli.is_some() {
+        seed_cfg.seed_ratio_milli = seed_ratio_milli;
+    }
+    if upload_limit.is_some() {
+        seed_cfg.upload_bytes_per_second = upload_limit;
+    }
+    if listen_port.is_some() {
+        seed_cfg.listen_port = listen_port;
+    }
     let mut destination: Option<PathBuf> = None;
     for argument in rest {
         if hub::is_pattern(&argument) {
@@ -432,8 +853,17 @@ async fn simple(
     // Magnets and .torrent files run through the torrent engine.
     if synkrisis::torrent::is_torrent(&what) {
         ensure!(include.is_empty(), "patterns only apply to repo pulls");
-        return torrent_simple(&what, destination, into_directory, transfer, state, dry_run, stop)
-            .await;
+        return torrent_simple(
+            &what,
+            destination,
+            into_directory,
+            transfer,
+            state,
+            dry_run,
+            &seed_cfg,
+            stop,
+        )
+        .await;
     }
 
     // A manifest on disk runs as a batch.
@@ -474,7 +904,11 @@ async fn simple(
         .map(drop);
     }
 
-    let endpoint = hub::endpoint()?;
+    let endpoints = registry_cfg.hf_endpoints(registry.as_deref())?;
+    let primary_endpoint = endpoints
+        .first()
+        .map(|(_, url)| url.clone())
+        .unwrap_or(hub::endpoint()?);
     let reference = if what.starts_with("hf:") {
         hub::parse_short(&what)
             .with_context(|| format!("{what:?} is not hf:org/repo[@revision]"))?
@@ -483,7 +917,7 @@ async fn simple(
             matches!(url.scheme(), "http" | "https"),
             "unsupported URL scheme in {what:?}"
         );
-        match hub::parse_url(&url, &endpoint)? {
+        match hub::parse_url(&url, &primary_endpoint)? {
             Some(reference) => reference,
             None => {
                 ensure!(include.is_empty(), "patterns only apply to repo pulls");
@@ -506,8 +940,36 @@ async fn simple(
         })?
     };
 
-    let hub = hub::Hub::new(endpoint)?;
-    let plan = hub.resolve(reference, &include).await?;
+    let pin_single = registry.is_some() || std::env::var_os("HF_ENDPOINT").is_some();
+    let (hub, plan) = if pin_single || endpoints.len() <= 1 {
+        let hub = hub::Hub::new(primary_endpoint)?;
+        let plan = hub.resolve(reference, &include).await?;
+        (hub, plan)
+    } else {
+        let mut last_error = None;
+        let mut resolved = None;
+        for (name, ep) in &endpoints {
+            let candidate = hub::Hub::new(ep.clone())?;
+            match candidate.resolve(reference.clone(), &include).await {
+                Ok(plan) => {
+                    resolved = Some((candidate, plan));
+                    break;
+                }
+                Err(error) => {
+                    let msg = format!("{error:#}");
+                    if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
+                        return Err(error);
+                    }
+                    eprintln!("synkrisis: registry {name} failed ({msg}), trying next...");
+                    last_error = Some(error);
+                }
+            }
+        }
+        match resolved {
+            Some(pair) => pair,
+            None => return Err(last_error.context("no configured registry resolved the repo")?),
+        }
+    };
     let (root, layout): (PathBuf, Vec<PathBuf>) = if plan.single_file {
         let file = &plan.files[0];
         let name = file.path.rsplit('/').next().unwrap_or(&file.path);
@@ -646,7 +1108,14 @@ async fn simple(
             })).collect::<Vec<_>>(),
         });
         tokio::fs::write(
-            root.join(".synkrisis.json"),
+            // Never write over a file the release itself ships under this name.
+            root.join(
+                if plan.files.iter().any(|file| file.path == ".synkrisis.json") {
+                    synkrisis::artifact::NOTES[0]
+                } else {
+                    synkrisis::artifact::NOTES[1]
+                },
+            ),
             serde_json::to_vec_pretty(&provenance)?,
         )
         .await
@@ -735,9 +1204,13 @@ async fn torrent_simple(
     transfer: TransferOptions,
     state: &Path,
     dry_run: bool,
+    seed: &synkrisis::torrent::SeedConfig,
     stop: &CancellationToken,
 ) -> Result<()> {
-    let plan = synkrisis::torrent::plan(what).await?;
+    let plan = tokio::select! {
+        plan = synkrisis::torrent::plan(what) => plan?,
+        _ = stop.cancelled() => return Err(synkrisis::Cancelled.into()),
+    };
     let fallback = plan
         .info_hash
         .as_deref()
@@ -778,10 +1251,13 @@ async fn torrent_simple(
     }
     let target = destination.unwrap_or_else(|| PathBuf::from(&name));
     if !into_directory(&target) && plan.files.len() > 1 {
-        eprintln!("synkrisis: {} names more than one file; using it as a directory", target.display());
+        eprintln!(
+            "synkrisis: {} names more than one file; using it as a directory",
+            target.display()
+        );
     }
     eprintln!("{} → {}", name, target.display());
-    torrent_live(what, target, state, &transfer, name, stop).await?;
+    torrent_live(what, target, state, &transfer, name, seed, stop).await?;
     Ok(())
 }
 
@@ -793,6 +1269,7 @@ async fn torrent_live(
     state: &Path,
     transfer: &TransferOptions,
     name: String,
+    seed: &synkrisis::torrent::SeedConfig,
     stop: &CancellationToken,
 ) -> Result<synkrisis::gate::Receipt> {
     use std::io::{IsTerminal, Write};
@@ -808,7 +1285,7 @@ async fn torrent_live(
     let live = std::io::stderr().is_terminal() && !transfer.json;
     let started = std::time::Instant::now();
     let printer = progress_printer(transfer.progress, 1, recorder.as_ref());
-    let work = synkrisis::torrent::fetch(what, destination, state, stop, &printer);
+    let work = synkrisis::torrent::fetch_with_seed(what, destination, state, seed, stop, &printer);
     tokio::pin!(work);
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let result = loop {
@@ -827,7 +1304,16 @@ async fn torrent_live(
     if live {
         eprint!("\r\x1b[2K");
     }
-    let receipt = result?;
+    let receipt = match result {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            let result = Err(error);
+            if let Some(recorder) = &recorder {
+                recorder.finished(0, &result);
+            }
+            return result.map(|_: Receipt| unreachable!());
+        }
+    };
     if let Some(recorder) = &recorder {
         let ok = Receipt {
             bytes: receipt.files.iter().map(|file| file.bytes).sum(),
@@ -989,7 +1475,7 @@ async fn run_jobs(
         {
             let mut failed = 0;
             let jobs_at_once = max_jobs.min(jobs.len()).min(transfer.requests()).max(1);
-            let pieces_at_once = transfer.requests().div_ceil(jobs_at_once);
+            let pieces_at_once = transfer.requests();
             let mut running = stream::iter(jobs.into_iter().enumerate())
                 .map(|(index, job)| async move {
                     let result = async {
@@ -1100,7 +1586,7 @@ fn report(receipt: &Receipt, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn status(state: &Path, json: bool) -> Result<()> {
+fn status(state: &Path, json: bool, errors: bool) -> Result<()> {
     let runs = runs::list(state)?;
     if json {
         let value: Vec<_> = runs
@@ -1122,7 +1608,10 @@ fn status(state: &Path, json: bool) -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    for listed in &runs {
+    let mut order: Vec<_> = runs.iter().collect();
+    order.sort_by_key(|l| l.run.finished || l.interrupted);
+    let mut failures = 0;
+    for listed in order {
         let run = &listed.run;
         let failed = run
             .jobs
@@ -1174,7 +1663,14 @@ fn status(state: &Path, json: bool) -> Result<()> {
         } else {
             line += &format!("  {} ago", duration(now.saturating_sub(run.updated)));
         }
+        if failed > 0 && !run.finished {
+            line += &format!("  {failed} failed")
+        }
         println!("{line}");
+        failures += failed;
+        if !errors {
+            continue;
+        }
         for job in run
             .jobs
             .iter()
@@ -1186,6 +1682,9 @@ fn status(state: &Path, json: bool) -> Result<()> {
                 job.error.as_deref().unwrap_or("failed")
             );
         }
+    }
+    if failures > 0 && !errors {
+        println!("Run synkrisis status --errors for per-file failure reports.")
     }
     Ok(())
 }
@@ -1212,4 +1711,135 @@ fn duration(seconds: u64) -> String {
         3600..86_400 => format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60),
         _ => format!("{}d", seconds / 86_400),
     }
+}
+
+async fn launch_seed(state: &Path, hash: &str) -> Result<()> {
+    use std::process::{Command, Stdio};
+    ensure!(
+        sharing::live(state, hash)?.is_none(),
+        "already sharing {hash}"
+    );
+    let session = sharing::nonce()?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(std::env::args_os().skip(1))
+        .env("SYNKRISIS_CHILD_SESSION", &session)
+        .env("SYNKRISIS_CHILD_HASH", hash)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and does not touch parent state.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x00000008 | 0x00000200);
+    }
+    let mut child = cmd.spawn()?;
+    for _ in 0..200 {
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!("seed worker exited during startup ({status})")
+        }
+        if sharing::live(state, hash)?.is_some_and(|s| s.session == session) {
+            println!(
+                "Background worker started for {hash}. Check with synkrisis shares. Stop with synkrisis stop-seed {hash}"
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    anyhow::bail!("worker did not register within 10 seconds")
+}
+
+async fn compare(
+    state: &Path,
+    what: Option<String>,
+    read: bool,
+    ask: bool,
+    json: bool,
+) -> Result<()> {
+    use synkrisis::artifact::{self, bytes};
+    let mut all = artifact::list(state)?;
+    let Some(what) = what else {
+        for item in &all {
+            let result = item.compare(&item.recall(state));
+            println!(
+                "{}  {}  {}",
+                item.repo.as_ref().unwrap_or(&item.name),
+                bytes(result.total),
+                result.headline
+            );
+        }
+        return Ok(());
+    };
+    let at = artifact::open(&mut all, &what)?;
+    if ask {
+        let sources = synkrisis::index::load(&state.join("discovery.json"))?;
+        let (found, errors) = artifact::ask(state, &all[at], sources).await;
+        for error in errors {
+            eprintln!("{error}");
+        }
+        all[at] = found;
+    }
+    artifact::save(state, &all)?;
+    let item = &all[at];
+    let readings = if read {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let last = std::sync::atomic::AtomicU64::new(0);
+        let progress = |done: u64, total: u64| {
+            let step = done * 20 / total.max(1);
+            if last.swap(step, std::sync::atomic::Ordering::Relaxed) != step {
+                let rate = done as f64 / started.elapsed().as_secs_f64().max(0.001);
+                eprintln!(
+                    "read {} of {}, {}/s",
+                    bytes(done),
+                    bytes(total),
+                    bytes(rate as u64)
+                );
+            }
+        };
+        item.read(
+            state,
+            &artifact::Watch {
+                stop: &stop,
+                progress: &progress,
+            },
+        )?
+    } else {
+        item.recall(state)
+    };
+    let result = item.compare(&readings);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1, "artifact": item, "comparison": result,
+            }))?
+        );
+        return Ok(());
+    }
+    println!(
+        "{}  {}",
+        item.repo.as_ref().unwrap_or(&item.name),
+        bytes(result.total)
+    );
+    println!("{}", result.headline);
+    for lane in &result.lanes {
+        println!("  {:<18}{}", item.copies[lane.copy].source, lane.note);
+    }
+    Ok(())
 }

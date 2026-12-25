@@ -41,6 +41,12 @@ pub enum State {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RunJob {
+    #[serde(default)]
+    pub uploaded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<crate::SourceProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piece_map: Option<crate::pieces::Map>,
     pub destination: PathBuf,
     pub state: State,
     pub bytes: u64,
@@ -84,6 +90,13 @@ pub struct Listed {
     pub run: Run,
     /// The writer is gone and never marked the run finished.
     pub interrupted: bool,
+}
+
+impl Listed {
+    /// Finished, with every job done.
+    pub fn complete(&self) -> bool {
+        self.run.finished && self.run.jobs.iter().all(|job| job.state == State::Done)
+    }
 }
 
 pub fn directory(state: &Path) -> PathBuf {
@@ -143,18 +156,18 @@ pub fn list(state: &Path) -> Result<Vec<Listed>> {
 }
 
 #[cfg(target_os = "linux")]
-fn alive(pid: u32) -> bool {
+pub fn alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn alive(pid: u32) -> bool {
+pub fn alive(pid: u32) -> bool {
     // Signal 0 checks existence without delivering anything.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
 #[cfg(not(unix))]
-fn alive(_pid: u32) -> bool {
+pub fn alive(_pid: u32) -> bool {
     // Without a cheap liveness check, trust the writer's heartbeat.
     true
 }
@@ -214,6 +227,9 @@ impl Recorder {
             jobs: jobs
                 .iter()
                 .map(|job| RunJob {
+                    uploaded_bytes: 0,
+                    sources: vec![],
+                    piece_map: None,
                     destination: if job.destination.is_relative() {
                         cwd.join(&job.destination)
                     } else {
@@ -263,6 +279,11 @@ impl Recorder {
                 Phase::Verifying => State::Verifying,
                 Phase::Seeding => State::Seeding,
             };
+            if progress.piece_map.is_some() || progress.phase != Phase::Seeding {
+                job.piece_map.clone_from(&progress.piece_map);
+            }
+            job.uploaded_bytes = progress.uploaded_bytes;
+            job.sources.clone_from(&progress.sources);
             job.bytes = progress.bytes;
             job.reused_bytes = progress.reused_bytes;
             job.total = progress.total.or(job.total);
@@ -279,6 +300,8 @@ impl Recorder {
             match result {
                 Ok(receipt) => {
                     job.state = State::Done;
+                    job.uploaded_bytes = receipt.uploaded_bytes;
+                    job.sources.clone_from(&receipt.sources);
                     job.bytes = receipt.bytes;
                     job.reused_bytes = receipt.reused_bytes;
                     job.total = Some(receipt.bytes);

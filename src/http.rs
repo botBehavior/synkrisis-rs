@@ -330,6 +330,7 @@ async fn fetch_piece(
     ensure!(data.len() == expected, "range response was truncated");
     source.remember(&landed);
     Ok(ReceivedPiece {
+        coverage: None,
         bytes: data,
         origin,
         peer: false,

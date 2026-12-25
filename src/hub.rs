@@ -179,6 +179,8 @@ pub struct File {
     pub path: String,
     pub size: u64,
     pub sha256: Option<String>,
+    /// Git blob id. The hub lists one for every file it stores outside LFS.
+    pub git: Option<String>,
     /// The hub masked this file's digest: it does that on gated repos it won't serve to
     /// the caller.
     pub withheld: bool,
@@ -211,6 +213,8 @@ struct Entry {
     #[serde(rename = "type")]
     kind: String,
     path: String,
+    #[serde(default)]
+    oid: String,
     #[serde(default)]
     size: u64,
     lfs: Option<Lfs>,
@@ -247,6 +251,13 @@ impl Hub {
             endpoint,
             token,
         })
+    }
+
+    /// A client that never sends a token, for comparisons.
+    pub fn anonymous(endpoint: Url) -> Result<Self> {
+        let mut hub = Self::new(endpoint)?;
+        hub.token = None;
+        Ok(hub)
     }
 
     /// Whether transfers from the hub origin should carry the token too.
@@ -396,7 +407,11 @@ impl Hub {
                 }
                 None => (entry.size, None, false),
             };
+            // An LFS entry's own oid names the pointer file, not the content.
+            let git = (sha256.is_none() && !withheld && entry.oid.len() == 40)
+                .then(|| entry.oid.to_ascii_lowercase());
             files.push(File {
+                git,
                 url: self.file_url(&reference, &commit, &entry.path)?,
                 path: entry.path,
                 size,

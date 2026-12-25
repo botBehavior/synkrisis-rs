@@ -1,18 +1,25 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
+#[path = "desktop/discover.rs"]
+mod discover;
+#[path = "desktop/inspector.rs"]
+mod inspector;
+use inspector::Inspector;
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use synkrisis::sharing;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use iced::{
-    Element, Fill, Subscription, Task, Theme,
+    Background, Border, Color, Element, Fill, Length, Subscription, Task, Theme,
     widget::{
-        button, checkbox, column, container, progress_bar, row, scrollable, text, text_input,
+        button, checkbox, column, container, progress_bar, row, scrollable, space, text, text_input,
     },
 };
 use synkrisis::{
@@ -20,17 +27,25 @@ use synkrisis::{
     control::{self, DesktopClient, Operation},
     manifest,
     queue::{Queue, Row, Snapshot, Status},
+    registry::RegistryConfig,
     runs,
+    torrent::{self, TorrentRecord},
 };
 
 #[derive(Parser)]
 #[command(version, about = "Synkrisis desktop download queue")]
 struct Arguments {
     /// Store the private queue in an explicit directory.
-    #[arg(long)]
+    #[arg(long, env = "SYNKRISIS_STATE_DIR")]
     state_dir: Option<PathBuf>,
+    /// Opt into a private list of searchable indexes.
+    #[arg(long)]
+    discovery_sources: Option<PathBuf>,
     #[arg(long, hide = true)]
     serve: bool,
+    /// Existing compatible desktop executable used to start the queue service.
+    #[arg(long, hide = true)]
+    queue_service: Option<PathBuf>,
 }
 
 #[derive(Default, Clone)]
@@ -142,7 +157,28 @@ impl LimitForm {
     }
 }
 
+const HISTORY_SAMPLES: usize = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavTab {
+    Transfers,
+    Library,
+    Sharing,
+    Discover,
+    Telemetry,
+    Registries,
+    Engine,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LimitPreset {
+    Balanced,
+    HighSpeed,
+    TenGig,
+}
+
 struct Desktop {
+    inspector: Inspector,
     client: Arc<DesktopClient>,
     root: PathBuf,
     /// Transfers started from the command line, read from their live status files.
@@ -150,31 +186,93 @@ struct Desktop {
     polling: bool,
     changing: bool,
     snapshot: Snapshot,
+    active_tab: NavTab,
     form: Form,
-    limits: Option<LimitForm>,
+    show_add: bool,
+    limits: LimitForm,
+    registries: RegistryConfig,
+    catalog: Vec<TorrentRecord>,
+    shares: Vec<sharing::Share>,
+    editor: discover::Editor,
+    discovery_path: PathBuf,
+    indexes: Vec<discover::Source>,
+    order: discover::Order,
+    seeded_only: bool,
+    query: String,
+    searching: bool,
+    files: Option<(String, Vec<(String, String)>)>,
+    results: discover::Results,
+    advanced: bool,
+    confirm: Option<String>,
+    refresh_error: Option<String>,
+    notice_expanded: bool,
+    hidden_notice: Option<String>,
+    copied_notice: Option<String>,
+    seed_seconds_input: String,
+    seed_ratio_input: String,
+    rate_history: VecDeque<u64>,
+    last_sample: Instant,
+    /// When the heavy file poll last ran, for the idle-tab backoff.
+    last_poll: Instant,
+    peak_rate: u64,
     error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
+    Desk(inspector::Action),
+    Piece(Option<usize>),
     Tick,
+    EditIndex(discover::Edit),
+    OpenRecord(String),
+    ReloadIndexes,
+    Source(usize, bool),
+    Order(discover::Order),
+    Seeded(bool),
+    Query(String),
+    Search(bool),
+    Inspect(String, String),
+    FileList(String, Result<Vec<(String, String)>, String>),
+    Back,
+    UseSource(String),
+    Found(discover::Results),
+    Advanced(bool),
+    StopSeed(sharing::Share),
+    Confirm(Option<String>),
+    StartSeed(PathBuf, PathBuf, String),
+    Started(Result<(), String>),
+    Dismiss,
+    ToggleNotice,
+    DismissNotice,
+
+    SelectTab(NavTab),
     Urls(String),
     Destination(String),
     Digest(String),
     PeerProfile(String),
     Batch(bool),
     Metalink(bool),
+    ToggleAdd,
     Add,
     Pause(u64),
     Resume(u64),
     Remove(u64),
     StopSharing(u64),
     Background(bool),
-    ToggleLimits,
+    ApplyPreset(LimitPreset),
     EditLimit(LimitField, String),
     SaveLimits,
+    ToggleRegistry(String),
+    ToggleSeedingDefault(bool),
+    EditSeedSeconds(String),
+    EditSeedRatio(String),
+    SaveRegistries,
+    CopyText(String, String),
     CliAccess(bool),
-    Polled(Result<Snapshot, String>),
+    Polled(
+        Result<Snapshot, String>,
+        Result<(Vec<runs::Listed>, Vec<TorrentRecord>, Vec<sharing::Share>), String>,
+    ),
     Changed {
         result: Result<Snapshot, String>,
         clear_form: bool,
@@ -198,38 +296,108 @@ fn main() -> Result<()> {
         return runtime.block_on(control::serve(&root, queue));
     }
 
-    let (client, snapshot) = runtime.block_on(open_desktop(root.clone()))?;
+    let (client, snapshot) = runtime.block_on(open_desktop(
+        root.clone(),
+        arguments.queue_service.as_deref(),
+    ))?;
     let client = Arc::new(client);
+    let (initial_registries, load_error) = match RegistryConfig::load(&root) {
+        Ok(config) => (config, None),
+        Err(e) => {
+            let mut config = RegistryConfig::default();
+            for provider in &mut config.registries {
+                provider.enabled = false
+            }
+            (
+                config,
+                Some(format!("Cannot read saved download mirrors. {e:#}")),
+            )
+        }
+    };
+    let discovery_path = arguments
+        .discovery_sources
+        .unwrap_or_else(|| root.join("discovery.json"));
+    let (indexes, load_error) = match discover::load(&discovery_path) {
+        Ok(rows) => (rows, load_error),
+        Err(e) => (vec![], Some(format!("Discovery settings: {e}"))),
+    };
     iced::application(
-        move || Desktop {
-            runs: runs::list(&root).unwrap_or_default(),
-            root: root.clone(),
-            snapshot: snapshot.clone(),
-            client: Arc::clone(&client),
-            polling: false,
-            changing: false,
-            form: Form::default(),
-            limits: None,
-            error: None,
+        move || {
+            let registries = initial_registries.clone();
+            let seed_seconds_input = registries
+                .seeding
+                .seed_seconds
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let seed_ratio_input = registries
+                .seeding
+                .seed_ratio_milli
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            Desktop {
+                inspector: Inspector::default(),
+                runs: runs::list(&root).unwrap_or_default(),
+                root: root.clone(),
+                snapshot: snapshot.clone(),
+                client: Arc::clone(&client),
+                polling: false,
+                changing: false,
+                active_tab: NavTab::Transfers,
+                form: Form::default(),
+                show_add: false,
+                limits: snapshot.settings.limits.unwrap_or_default().into(),
+                registries,
+                catalog: torrent::list_catalog(&root),
+                shares: vec![],
+                indexes: indexes.clone(),
+                editor: Default::default(),
+                discovery_path: discovery_path.clone(),
+                order: Default::default(),
+                seeded_only: false,
+                query: String::new(),
+                searching: false,
+                files: None,
+                results: discover::Results::default(),
+                advanced: false,
+                confirm: None,
+                refresh_error: None,
+                notice_expanded: false,
+                hidden_notice: None,
+                copied_notice: None,
+                seed_seconds_input,
+                seed_ratio_input,
+                rate_history: VecDeque::from(vec![0; HISTORY_SAMPLES]),
+                last_sample: Instant::now(),
+                last_poll: Instant::now(),
+                peak_rate: 0,
+                error: load_error.clone(),
+            }
         },
         Desktop::update,
         Desktop::view,
     )
     .title("Synkrisis")
     .theme(Theme::Dark)
-    .window_size((940.0, 640.0))
+    .window(iced::window::Settings {
+        size: iced::Size::new(1180., 820.),
+        min_size: Some(iced::Size::new(860., 600.)),
+        ..Default::default()
+    })
     .subscription(Desktop::subscription)
     .run()
     .map_err(|error| anyhow::anyhow!("desktop window: {error}"))
 }
 
-async fn open_desktop(root: PathBuf) -> Result<(DesktopClient, Snapshot)> {
+async fn open_desktop(
+    root: PathBuf,
+    queue_service: Option<&Path>,
+) -> Result<(DesktopClient, Snapshot)> {
     if let Ok(client) = DesktopClient::attach(root.clone()).await {
         let status = client.call(Operation::Status).await?;
         return Ok((client, status));
     }
 
-    let mut child = start_service(&root)?;
+    let mut child = start_service(&root, queue_service)?;
     let started = std::time::Instant::now();
     loop {
         if let Ok(client) = DesktopClient::attach(root.clone()).await {
@@ -248,8 +416,15 @@ async fn open_desktop(root: PathBuf) -> Result<(DesktopClient, Snapshot)> {
     }
 }
 
-fn start_service(root: &Path) -> Result<Child> {
-    let mut command = Command::new(std::env::current_exe()?);
+fn start_service(root: &Path, queue_service: Option<&Path>) -> Result<Child> {
+    let executable = match queue_service {
+        Some(path) => {
+            ensure!(path.is_absolute(), "queue service path must be absolute");
+            path.to_owned()
+        }
+        None => std::env::current_exe()?,
+    };
+    let mut command = Command::new(executable);
     command
         .arg("--serve")
         .arg("--state-dir")
@@ -273,33 +448,338 @@ fn start_service(root: &Path) -> Result<Child> {
 
 impl Desktop {
     fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(Duration::from_millis(200)).map(|_| Message::Tick)
+        Subscription::batch([
+            iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick),
+            iced::keyboard::listen().filter_map(|event| match event {
+                iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Character(c),
+                    modifiers,
+                    ..
+                } if modifiers.command() && c.as_str() == "n" => Some(Message::ToggleAdd),
+                iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                } => Some(Message::Dismiss),
+                _ => None,
+            }),
+        ])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = match message {
             Message::Tick if !self.polling && !self.changing => {
+                // The heavy poll re-reads every run, catalog and share file and
+                // rebuilds the view. Keep it hot only while something moves or
+                // the operator watches a live tab; quiet seeds and idle tabs
+                // settle to 4 s.
+                let busy = self.runs.iter().any(|listed| {
+                    !listed.run.finished
+                        && !listed.interrupted
+                        && listed.run.jobs.iter().any(|job| {
+                            !matches!(job.state, runs::State::Seeding | runs::State::Queued)
+                        })
+                });
+                let watching = matches!(
+                    self.active_tab,
+                    NavTab::Transfers | NavTab::Sharing | NavTab::Telemetry
+                );
+                if !busy && !watching && self.last_poll.elapsed() < Duration::from_secs(4) {
+                    return Task::none();
+                }
+                self.last_poll = Instant::now();
                 self.polling = true;
                 let client = Arc::clone(&self.client);
+                let root = self.root.clone();
                 return Task::perform(
                     async move {
-                        client
+                        let files = tokio::task::spawn_blocking(move || -> Result<_> {
+                            Ok((
+                                runs::list(&root)?,
+                                torrent::read_catalog(&root)?,
+                                sharing::list(&root)?,
+                            ))
+                        });
+                        let state = client
                             .call(Operation::Status)
                             .await
-                            .map_err(|error| format!("{error:#}"))
+                            .map_err(|e| format!("{e:#}"));
+                        let index = files
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| format!("{e:#}")));
+                        (state, index)
                     },
-                    Message::Polled,
+                    |(state, index)| Message::Polled(state, index),
                 );
             }
+            Message::Desk(action) => return Inspector::update(self, action),
+            Message::Piece(cell) => {
+                self.inspector.cell = cell;
+                return Task::none();
+            }
+            Message::ToggleNotice => {
+                self.notice_expanded = !self.notice_expanded;
+                return Task::none();
+            }
+            Message::DismissNotice => {
+                if self.error.take().is_none() {
+                    self.hidden_notice = self
+                        .refresh_error
+                        .clone()
+                        .or_else(|| self.snapshot.notice.clone());
+                }
+                self.notice_expanded = false;
+                return Task::none();
+            }
+            Message::Dismiss => {
+                if self.notice_expanded {
+                    self.notice_expanded = false;
+                    return Task::none();
+                }
+                if self.confirm.is_none()
+                    && !self.show_add
+                    && self.error.is_none()
+                    && self.copied_notice.is_none()
+                {
+                    self.inspector.select(None);
+                }
+
+                self.confirm = None;
+                self.show_add = false;
+                self.error = None;
+                self.copied_notice = None;
+                return Task::none();
+            }
+            Message::Order(order) => {
+                self.order = order;
+                return Task::none();
+            }
+            Message::Seeded(v) => {
+                self.seeded_only = v;
+                return Task::none();
+            }
+            Message::Source(i, v) => {
+                if let Some(src) = self.indexes.get_mut(i) {
+                    src.enabled = v;
+                }
+                return Task::none();
+            }
+            Message::EditIndex(edit) => {
+                self.copied_notice = None;
+                self.error = self
+                    .edit_index(edit)
+                    .err()
+                    .map(|e| format!("Discovery settings: {e}"));
+                return Task::none();
+            }
+            Message::OpenRecord(hash) => {
+                self.active_tab = NavTab::Library;
+                self.inspector.reset();
+                self.show_add = false;
+                let task = Inspector::update(self, inspector::Action::Find(hash.clone()));
+                self.inspector
+                    .select(Some(inspector::Target::Torrent(hash)));
+                return task;
+            }
+            Message::ReloadIndexes => {
+                match discover::load(&self.discovery_path) {
+                    Ok(rows) => {
+                        self.indexes = rows;
+                        self.error = None;
+                        self.results = Default::default()
+                    }
+                    Err(e) => {
+                        self.indexes.clear();
+                        self.error = Some(format!("Discovery settings: {e}"))
+                    }
+                }
+                return Task::none();
+            }
+            Message::Query(query) => {
+                self.query = query;
+                return Task::none();
+            }
+            Message::Advanced(show) => {
+                self.advanced = show;
+                if !show {
+                    self.form.digest.clear();
+                    self.form.peer_profile.clear();
+                }
+                return Task::none();
+            }
+            Message::Inspect(id, url) => {
+                if self.searching {
+                    return Task::none();
+                }
+                self.searching = true;
+                let label = format!(
+                    "{}   /   {}",
+                    id,
+                    reqwest::Url::parse(&url)
+                        .unwrap()
+                        .host_str()
+                        .unwrap_or_default()
+                );
+                return Task::perform(discover::files(url, id), move |r| {
+                    Message::FileList(label, r.map_err(|e| e.to_string()))
+                });
+            }
+            Message::FileList(label, rows) => {
+                self.searching = false;
+                match rows {
+                    Ok(files) => self.files = Some((label, files)),
+                    Err(error) => self.error = Some(error),
+                }
+                return Task::none();
+            }
+            Message::Back => {
+                self.files = None;
+                return Task::none();
+            }
+            Message::UseSource(url) => {
+                if !self.form.urls.is_empty()
+                    || !self.form.destination.is_empty()
+                    || !self.form.digest.is_empty()
+                    || !self.form.peer_profile.is_empty()
+                {
+                    self.error =
+                        Some("A transfer draft is open. Finish it or copy this file link.".into());
+                    return Task::none();
+                }
+                self.form = Form {
+                    urls: url,
+                    ..Default::default()
+                };
+                if self.active_tab != NavTab::Transfers {
+                    self.inspector.reset()
+                }
+                self.active_tab = NavTab::Transfers;
+                self.show_add = true;
+                return iced::widget::operation::focus("destination");
+            }
+            Message::Search(trending) => {
+                if self.searching
+                    || (!trending && self.query.trim().is_empty())
+                    || !self.indexes.iter().any(|s| s.enabled)
+                {
+                    return Task::none();
+                }
+                self.searching = true;
+                self.order = Default::default();
+                return Task::perform(
+                    discover::search(self.indexes.clone(), self.query.trim().into(), trending),
+                    Message::Found,
+                );
+            }
+            Message::Found(results) => {
+                self.searching = false;
+                self.results = results;
+                return iced::widget::operation::snap_to(
+                    "results",
+                    iced::widget::operation::RelativeOffset::START,
+                );
+            }
+            Message::Confirm(hash) => {
+                self.confirm = hash;
+                return Task::none();
+            }
+            Message::StartSeed(file, dir, hash) => {
+                self.confirm = None;
+                let root = self.root.clone();
+                return Task::perform(
+                    async move {
+                        let bin = std::env::current_exe()
+                            .map_err(|e| e.to_string())?
+                            .with_file_name(format!("synkrisis{}", std::env::consts::EXE_SUFFIX));
+                        let output = tokio::process::Command::new(bin)
+                            .env("SYNKRISIS_STATE_DIR", root)
+                            .env("SYNKRISIS_EXPECTED_HASH", hash)
+                            .args(["seed", "--background"])
+                            .arg(file)
+                            .arg(dir)
+                            .output()
+                            .await
+                            .map_err(|e| format!("Start seed: {e}"))?;
+                        if output.status.success() {
+                            Ok(())
+                        } else {
+                            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+                        }
+                    },
+                    Message::Started,
+                );
+            }
+            Message::Started(result) => {
+                match result {
+                    Ok(()) => return self.update(Message::SelectTab(NavTab::Sharing)),
+                    Err(e) => self.error = Some(e),
+                }
+                return Task::none();
+            }
+            Message::StopSeed(share) => {
+                if let Err(e) = share.stop(&self.root) {
+                    self.error = Some(e.to_string())
+                }
+                return Task::none();
+            }
             Message::Tick => return Task::none(),
-            Message::Polled(result) => {
+            Message::SelectTab(tab) => {
+                self.active_tab = tab;
+                self.inspector.reset();
+                self.show_add = false;
+                self.confirm = None;
+                self.copied_notice = None;
+                return iced::widget::operation::snap_to(
+                    "queue",
+                    iced::widget::operation::RelativeOffset::START,
+                );
+            }
+            Message::Polled(result, index) => {
                 self.polling = false;
-                self.runs = runs::list(&self.root).unwrap_or_default();
+                match index {
+                    Ok((runs, catalog, shares)) => {
+                        self.runs = runs;
+                        self.catalog = catalog;
+                        self.shares = shares;
+                        self.refresh_error = None;
+                    }
+                    Err(e) => {
+                        self.shares.clear();
+                        self.refresh_error = Some(e)
+                    }
+                }
                 if !self.changing {
                     match result {
                         Ok(snapshot) => self.snapshot = snapshot,
                         Err(error) => self.error = Some(error),
                     }
+                }
+                if self.hidden_notice.as_ref()
+                    != self
+                        .refresh_error
+                        .as_ref()
+                        .or(self.snapshot.notice.as_ref())
+                {
+                    self.hidden_notice = None;
+                }
+                Inspector::refresh(self);
+                if self.last_sample.elapsed() >= Duration::from_millis(400) {
+                    let rate: u64 = self
+                        .runs
+                        .iter()
+                        .filter(|listed| {
+                            !listed.run.finished
+                                && !listed.interrupted
+                                && !listed.run.name.starts_with("seed:")
+                        })
+                        .map(|listed| listed.run.bytes_per_second())
+                        .sum();
+                    self.peak_rate = self.peak_rate.max(rate);
+                    if self.rate_history.len() >= HISTORY_SAMPLES {
+                        self.rate_history.pop_front();
+                    }
+                    self.rate_history.push_back(rate);
+                    self.last_sample = Instant::now();
                 }
                 return Task::none();
             }
@@ -310,6 +790,8 @@ impl Desktop {
                         self.snapshot = snapshot;
                         self.error = None;
                         if clear_form {
+                            self.show_add = false;
+                            self.advanced = false;
                             self.form.urls.clear();
                             self.form.destination.clear();
                             self.form.digest.clear();
@@ -347,31 +829,118 @@ impl Desktop {
                 self.form.metalink = value;
                 return Task::none();
             }
+            Message::ToggleAdd => {
+                if self.active_tab != NavTab::Transfers {
+                    self.inspector.reset()
+                }
+                self.active_tab = NavTab::Transfers;
+                self.show_add = !self.show_add;
+                if self.show_add {
+                    return iced::widget::operation::focus("source");
+                }
+                return Task::none();
+            }
             Message::Add => self.add().map(|op| (op, true)),
             Message::Pause(id) => Ok((Operation::Pause { id }, false)),
             Message::Resume(id) => self.resume(id).map(|op| (op, false)),
             Message::StopSharing(id) => Ok((Operation::StopSharing { id }, false)),
             Message::Remove(id) => Ok((Operation::Remove { id }, false)),
-            Message::ToggleLimits => {
-                self.limits = if self.limits.is_some() {
-                    None
-                } else {
-                    Some(self.snapshot.settings.limits.unwrap_or_default().into())
+            Message::ApplyPreset(preset) => {
+                let options = match preset {
+                    LimitPreset::Balanced => Options {
+                        requests: 8,
+                        requests_per_origin: 8,
+                        buffer_bytes: 64 * 1024 * 1024,
+                        piece_bytes: 4 * 1024 * 1024,
+                        timeout: Duration::from_secs(30),
+                        bandwidth_bytes_per_second: None,
+                    },
+                    LimitPreset::HighSpeed => Options {
+                        requests: 32,
+                        requests_per_origin: 32,
+                        buffer_bytes: 256 * 1024 * 1024,
+                        piece_bytes: 8 * 1024 * 1024,
+                        timeout: Duration::from_secs(30),
+                        bandwidth_bytes_per_second: None,
+                    },
+                    LimitPreset::TenGig => Options {
+                        requests: 64,
+                        requests_per_origin: 64,
+                        buffer_bytes: 512 * 1024 * 1024,
+                        piece_bytes: 16 * 1024 * 1024,
+                        timeout: Duration::from_secs(30),
+                        bandwidth_bytes_per_second: None,
+                    },
                 };
+                self.limits = options.into();
                 return Task::none();
             }
             Message::EditLimit(field, value) => {
-                if let Some(form) = &mut self.limits {
-                    form.set(field, value);
-                }
+                self.limits.set(field, value);
                 return Task::none();
             }
             Message::SaveLimits => self
                 .limits
-                .as_ref()
-                .context("transfer limits form")
-                .and_then(LimitForm::read)
+                .read()
                 .map(|limits| (Operation::SetLimits { limits }, false)),
+            Message::ToggleRegistry(name) => {
+                if let Some(entry) = self
+                    .registries
+                    .registries
+                    .iter_mut()
+                    .find(|entry| entry.name == name)
+                {
+                    entry.enabled = !entry.enabled;
+                }
+                return Task::none();
+            }
+            Message::ToggleSeedingDefault(enabled) => {
+                self.registries.seeding.enabled = enabled;
+                return Task::none();
+            }
+            Message::EditSeedSeconds(value) => {
+                self.seed_seconds_input = value;
+                return Task::none();
+            }
+            Message::EditSeedRatio(value) => {
+                self.seed_ratio_input = value;
+                return Task::none();
+            }
+            Message::SaveRegistries => {
+                let secs = self.seed_seconds_input.trim();
+                self.registries.seeding.seed_seconds = if secs.is_empty() {
+                    None
+                } else {
+                    match secs.parse() {
+                        Ok(value) => Some(value),
+                        Err(error) => {
+                            self.error = Some(format!("invalid seed seconds: {error}"));
+                            return Task::none();
+                        }
+                    }
+                };
+                let ratio = self.seed_ratio_input.trim();
+                self.registries.seeding.seed_ratio_milli = if ratio.is_empty() {
+                    None
+                } else {
+                    match ratio.parse() {
+                        Ok(value) => Some(value),
+                        Err(error) => {
+                            self.error = Some(format!("invalid seed ratio: {error}"));
+                            return Task::none();
+                        }
+                    }
+                };
+                match self.registries.save(&self.root) {
+                    Ok(()) => self.error = None,
+                    Err(error) => self.error = Some(format!("{error:#}")),
+                }
+                return Task::none();
+            }
+            Message::CopyText(label, value) => {
+                self.copied_notice = Some(format!("Copied {label} to clipboard"));
+                return iced::clipboard::write(value);
+            }
             Message::Background(enabled) => Ok((Operation::SetBackground { enabled }, false)),
             Message::CliAccess(enabled) => Ok((Operation::SetCliAccess { enabled }, false)),
         };
@@ -476,27 +1045,146 @@ impl Desktop {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let title = row![
-            text("Synkrisis").size(30).width(Fill),
-            checkbox(self.snapshot.settings.background)
-                .label("Continue after closing")
-                .on_toggle(Message::Background),
-            checkbox(self.snapshot.settings.cli_access)
-                .label("Allow CLI control")
-                .on_toggle(Message::CliAccess),
-            button(if self.limits.is_some() {
-                "Hide limits"
-            } else {
-                "Transfer limits"
+        let active_rate: u64 = self
+            .runs
+            .iter()
+            .filter(|listed| {
+                !listed.run.finished && !listed.interrupted && !listed.run.name.starts_with("seed:")
             })
-            .on_press(Message::ToggleLimits),
+            .map(|listed| listed.run.bytes_per_second())
+            .sum();
+        let active_runs = self
+            .runs
+            .iter()
+            .filter(|listed| {
+                !listed.run.finished && !listed.interrupted && !listed.run.name.starts_with("seed:")
+            })
+            .count();
+        let active_queue = self
+            .snapshot
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.status, Status::Running | Status::Queued))
+            .count();
+        let mut nav = row![
+            text("◈  SYNKRISIS").size(17).color(ACCENT),
+            space().width(10)
         ]
-        .spacing(16)
+        .spacing(3)
         .align_y(iced::Center);
+        for (tab, label) in [
+            (NavTab::Transfers, "Transfers"),
+            (NavTab::Library, "Library"),
+            (NavTab::Sharing, "Sharing"),
+            (NavTab::Discover, "Discover"),
+            (NavTab::Telemetry, "Activity"),
+            (NavTab::Registries, "Sources"),
+            (NavTab::Engine, "Settings"),
+        ] {
+            nav = nav.push(
+                button(text(label).size(14))
+                    .style(nav_button_style(self.active_tab == tab))
+                    .padding([8, 9])
+                    .on_press(Message::SelectTab(tab)),
+            );
+        }
+        nav = nav.push(space().width(Fill)).push(
+            button(text(if self.show_add { "Close" } else { "+  New" }).size(14))
+                .style(primary_button)
+                .padding([8, 14])
+                .on_press(Message::ToggleAdd),
+        );
+        let mut main_col = column![container(nav).padding([9, 0])]
+            .spacing(6)
+            .width(Fill)
+            .height(Fill);
+        if let Some(error) = self.error.as_deref().or_else(|| {
+            self.refresh_error
+                .as_deref()
+                .or(self.snapshot.notice.as_deref())
+                .filter(|s| Some(*s) != self.hidden_notice.as_deref())
+        }) {
+            let headline = error
+                .lines()
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or("Operation failed")
+                .trim();
+            let short: String = headline.chars().take(92).collect();
+            let extra = short.len() < error.len();
+            let mut line = row![
+                container(
+                    text(if extra { format!("{short}…") } else { short })
+                        .size(13)
+                        .color(WARNING)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                )
+                .width(Fill)
+                .clip(true)
+            ]
+            .align_y(iced::Center)
+            .spacing(8);
+            if extra {
+                line = line.push(
+                    button(
+                        text(if self.notice_expanded {
+                            "Hide details"
+                        } else {
+                            "Details"
+                        })
+                        .size(13),
+                    )
+                    .style(ghost_button)
+                    .on_press(Message::ToggleNotice),
+                )
+            }
+            line = line.push(
+                button(text("Dismiss").size(13))
+                    .style(ghost_button)
+                    .on_press(Message::DismissNotice),
+            );
+            let mut notice = column![line].spacing(6);
+            if extra && self.notice_expanded {
+                notice = notice.push(scrollable(text(error).size(12)).height(92))
+            }
+            main_col = main_col.push(
+                container(notice)
+                    .padding([6, 12])
+                    .style(subcard_style)
+                    .width(Fill),
+            );
+        }
+
+        if let Some(notice) = &self.copied_notice {
+            main_col = main_col.push(text(notice).size(13).color(SUCCESS));
+        }
+        if self.show_add {
+            main_col = main_col.push(self.view_composer());
+        }
+
+        let body: Element<'_, Message> = match self.active_tab {
+            NavTab::Transfers | NavTab::Library | NavTab::Sharing => self.inspector.view(self),
+            NavTab::Discover => self.view_discover(),
+            NavTab::Telemetry => self.view_telemetry(active_rate, active_runs, active_queue),
+            NavTab::Registries => self.view_registries(),
+            NavTab::Engine => self.view_engine(),
+        };
+        main_col = main_col.push(container(body).height(Fill).width(Fill));
+        main_col = main_col.push(self.inspector.footer(self));
+        container(main_col)
+            .padding([0, 16])
+            .width(Fill)
+            .height(Fill)
+            .style(app_background)
+            .into()
+    }
+
+    fn view_composer(&self) -> Element<'_, Message> {
         let add_form = if self.form.batch {
             column![
                 row![
-                    text_input("Manifest file path", &self.form.urls).on_input(Message::Urls),
+                    text_input("Manifest file path", &self.form.urls)
+                        .id("source")
+                        .on_input(Message::Urls),
                     checkbox(self.form.metalink)
                         .label("Metalink")
                         .on_toggle(Message::Metalink),
@@ -509,27 +1197,44 @@ impl Desktop {
             .spacing(8)
         } else {
             column![
-                text_input("Source URLs separated by spaces", &self.form.urls)
-                    .on_input(Message::Urls),
+                text_input(
+                    "Paste a download URL or space-separated mirrors",
+                    &self.form.urls
+                )
+                .id("source")
+                .padding(11)
+                .on_input(Message::Urls),
                 text_input("Destination file path", &self.form.destination)
-                    .on_input(Message::Destination),
-                text_input("SHA-256 digest (optional)", &self.form.digest)
-                    .on_input(Message::Digest),
-                text_input("Peer profile JSON path (optional)", &self.form.peer_profile)
-                    .on_input(Message::PeerProfile),
+                    .id("destination")
+                    .padding(11)
+                    .on_input(Message::Destination)
+                    .on_submit(Message::Add),
+                checkbox(self.advanced)
+                    .label("Checksum and peer profile")
+                    .on_toggle(Message::Advanced),
             ]
+            .extend(self.advanced.then(|| -> Element<'_, Message> {
+                row![
+                    text_input("SHA-256 digest", &self.form.digest).on_input(Message::Digest),
+                    text_input("Peer profile path", &self.form.peer_profile)
+                        .on_input(Message::PeerProfile)
+                ]
+                .spacing(10)
+                .into()
+            }))
             .spacing(8)
         };
 
-        let add = container(
+        container(
             column![
                 row![
                     text(if self.form.batch {
-                        "Import batch"
+                        "Import batch manifest"
                     } else {
-                        "Add transfer"
+                        "New transfer"
                     })
-                    .size(18)
+                    .size(16)
+                    .color(TEXT_PRIMARY)
                     .width(Fill),
                     checkbox(self.form.batch)
                         .label("Batch manifest")
@@ -542,169 +1247,608 @@ impl Desktop {
                 } else {
                     "Add and start"
                 })
-                .on_press(Message::Add),
+                .style(primary_button)
+                .padding([7, 16])
+                .on_press_maybe(
+                    (!self.form.urls.trim().is_empty()
+                        && !self.form.destination.trim().is_empty()
+                        && !self.changing)
+                        .then_some(Message::Add)
+                ),
             ]
             .spacing(10),
         )
         .padding(16)
         .width(Fill)
-        .style(container::rounded_box);
+        .style(card_style)
+        .into()
+    }
 
-        let jobs = self
-            .snapshot
-            .jobs
+    fn view_discover(&self) -> Element<'_, Message> {
+        if let Some((label, files)) = &self.files {
+            let mut list = column![].spacing(6);
+            for (name, url) in files {
+                list = list.push(
+                    container(
+                        row![
+                            text(name).size(14).width(Fill),
+                            button("Copy link")
+                                .style(ghost_button)
+                                .on_press(Message::CopyText("file link".into(), url.clone())),
+                            button("Get file…")
+                                .style(primary_button)
+                                .on_press(Message::UseSource(url.clone()))
+                        ]
+                        .align_y(iced::Center)
+                        .spacing(8),
+                    )
+                    .padding(10)
+                    .width(Fill)
+                    .style(card_style),
+                );
+            }
+            return column![button("Back to results").style(ghost_button).on_press(Message::Back),
+                text(label).size(22),text(format!("{} files   /   Links use the provider’s reported revision. Choose a destination before starting.",files.len())).size(13).color(TEXT_MUTED),
+                scrollable(list).height(Fill)].spacing(16).into();
+        }
+        self.catalog_view()
+    }
+
+    fn view_telemetry(
+        &self,
+        active_rate: u64,
+        active_runs: usize,
+        active_queue: usize,
+    ) -> Element<'_, Message> {
+        let avg_rate = {
+            let non_zero: Vec<u64> = self
+                .rate_history
+                .iter()
+                .copied()
+                .filter(|&v| v > 0)
+                .collect();
+            if non_zero.is_empty() {
+                0
+            } else {
+                non_zero.iter().sum::<u64>() / non_zero.len() as u64
+            }
+        };
+        let total_moved: u64 = self
+            .runs
             .iter()
-            .fold(column![].spacing(8).width(Fill), |list, entry| {
-                list.push(job_row(entry))
-            });
-        let mut content = column![title].spacing(14);
-        if let Some(limits) = &self.limits {
-            let idle = self.snapshot.jobs.iter().all(|job| {
-                !matches!(
-                    job.status,
-                    Status::Running | Status::Pausing | Status::Queued
+            .map(|listed| listed.run.bytes())
+            .sum::<u64>()
+            + self
+                .snapshot
+                .jobs
+                .iter()
+                .filter_map(|job| job.progress.as_ref().map(|p| p.bytes))
+                .sum::<u64>();
+        let total_reused: u64 = self
+            .runs
+            .iter()
+            .flat_map(|listed| listed.run.jobs.iter().map(|j| j.reused_bytes))
+            .sum::<u64>()
+            + self
+                .snapshot
+                .jobs
+                .iter()
+                .filter_map(|job| job.progress.as_ref().map(|p| p.reused_bytes))
+                .sum::<u64>();
+
+        let kpis = row![
+            metric_card(
+                "CURRENT",
+                format!("{}/s", human(active_rate)),
+                format!("{} active streams", active_runs + active_queue),
+                ACCENT,
+            ),
+            metric_card(
+                "PEAK OBSERVED",
+                format!("{}/s", human(self.peak_rate)),
+                format!("Avg {}/s", human(avg_rate)),
+                SUCCESS,
+            ),
+            metric_card(
+                "CHECKPOINT REUSE",
+                human(total_reused),
+                format!("{} total moved", human(total_moved)),
+                TEXT_PRIMARY,
+            ),
+        ]
+        .spacing(10)
+        .width(Fill);
+
+        let mut sources_col = column![].spacing(8).width(Fill);
+        for listed in &self.runs {
+            let status_txt = if listed.run.finished {
+                "finished"
+            } else if listed.interrupted {
+                "interrupted"
+            } else {
+                "active"
+            };
+            sources_col = sources_col.push(
+                container(
+                    row![
+                        text(&listed.run.name)
+                            .size(13)
+                            .color(TEXT_PRIMARY)
+                            .width(Fill),
+                        pill(
+                            status_txt,
+                            if listed.run.finished { SUCCESS } else { ACCENT }
+                        ),
+                        text(format!(
+                            "{} · {}/s",
+                            human(listed.run.bytes()),
+                            human(listed.run.bytes_per_second())
+                        ))
+                        .size(13)
+                        .color(TEXT_MUTED),
+                    ]
+                    .spacing(10)
+                    .align_y(iced::Center),
                 )
-            });
-            content = content.push(
+                .padding([10, 12])
+                .width(Fill)
+                .style(subcard_style),
+            );
+        }
+
+        column![
+            text("Activity").size(29).color(TEXT_PRIMARY),
+            kpis,
+            throughput_chart(&self.rate_history, self.peak_rate, 140.0),
+            text("RECENT & ACTIVE SESSIONS").size(12).color(TEXT_MUTED),
+            scrollable(sources_col).height(Fill),
+        ]
+        .spacing(14)
+        .height(Fill)
+        .into()
+    }
+
+    fn view_registries(&self) -> Element<'_, Message> {
+        let mut reg_rows = column![].spacing(8);
+        for entry in &self.registries.registries {
+            let name = entry.name.clone();
+            let mut info = column![
+                row![
+                    checkbox(entry.enabled)
+                        .label(entry.name.as_str())
+                        .on_toggle(move |_| Message::ToggleRegistry(name.clone())),
+                    pill(
+                        entry.kind.label(),
+                        if entry.enabled { ACCENT } else { TEXT_MUTED }
+                    ),
+                    text(&entry.endpoint).size(12).color(TEXT_MUTED).width(Fill),
+                ]
+                .spacing(10)
+                .align_y(iced::Center),
+            ]
+            .spacing(4);
+            if !entry.relays.is_empty() {
+                info = info.push(
+                    text(format!("Relays: {}", entry.relays.join(", ")))
+                        .size(11)
+                        .color(TEXT_MUTED),
+                );
+            }
+            reg_rows = reg_rows.push(
+                container(info)
+                    .padding([10, 12])
+                    .width(Fill)
+                    .style(subcard_style),
+            );
+        }
+
+        let page = column![text("Sources & defaults").size(29)]
+            .spacing(18)
+            .push(
                 container(
                     column![
+                        text("Configured Providers").size(15).color(TEXT_PRIMARY),
+                        reg_rows,
+                    ]
+                    .spacing(10),
+                )
+                .padding(16)
+                .width(Fill)
+                .style(card_style),
+            )
+            .push(
+                container(
+                    column![
+                        text("Default Torrent Seeding Policy")
+                            .size(15)
+                            .color(TEXT_PRIMARY),
+                        checkbox(self.registries.seeding.enabled)
+                            .label("Seed torrents automatically after download")
+                            .on_toggle(Message::ToggleSeedingDefault),
                         row![
-                            limits.input(LimitField::Requests, "Concurrent requests"),
-                            limits.input(LimitField::PerOrigin, "Requests per origin"),
-                            limits.input(LimitField::Timeout, "Timeout (seconds)"),
+                            column![
+                                text("Seed duration (seconds, blank = unlimited)")
+                                    .size(12)
+                                    .color(TEXT_MUTED),
+                                text_input("Unlimited", &self.seed_seconds_input)
+                                    .on_input(Message::EditSeedSeconds),
+                            ]
+                            .spacing(4)
+                            .width(Fill),
+                            column![
+                                text("Seed ratio (milli, 1000 = 1.0x)")
+                                    .size(12)
+                                    .color(TEXT_MUTED),
+                                text_input("Unlimited", &self.seed_ratio_input)
+                                    .on_input(Message::EditSeedRatio),
+                            ]
+                            .spacing(4)
+                            .width(Fill),
                         ]
-                        .spacing(10),
+                        .spacing(12),
+                        button("Save registries & seeding policy")
+                            .style(primary_button)
+                            .padding([8, 16])
+                            .on_press(Message::SaveRegistries),
+                    ]
+                    .spacing(12),
+                )
+                .padding(16)
+                .width(Fill)
+                .style(card_style),
+            );
+
+        scrollable(page).height(Fill).into()
+    }
+
+    fn view_engine(&self) -> Element<'_, Message> {
+        let idle = self.snapshot.jobs.iter().all(|job| {
+            !matches!(
+                job.status,
+                Status::Running | Status::Pausing | Status::Queued
+            )
+        });
+
+        let preset_card = |preset: LimitPreset, title: &'static str, spec: &'static str| {
+            button(
+                column![
+                    text(title).size(14).color(TEXT_PRIMARY),
+                    text(spec).size(12).color(TEXT_MUTED),
+                ]
+                .spacing(4),
+            )
+            .width(Fill)
+            .padding(12)
+            .style(ghost_button)
+            .on_press(Message::ApplyPreset(preset))
+        };
+
+        scrollable(
+            column![
+                text("Settings").size(29).color(TEXT_PRIMARY),
+                text("Desktop queue").size(17),
+                checkbox(self.snapshot.settings.background)
+                    .label("Continue desktop transfers after closing")
+                    .on_toggle(Message::Background),
+                checkbox(self.snapshot.settings.cli_access)
+                    .label("Allow CLI control of the desktop queue")
+                    .on_toggle(Message::CliAccess),
+                text("Transfer limits").size(17),
+                row![
+                    preset_card(
+                        LimitPreset::Balanced,
+                        "Balanced",
+                        "8 req · 4 MB piece · 64 MB buf"
+                    ),
+                    preset_card(
+                        LimitPreset::HighSpeed,
+                        "High-Speed",
+                        "32 req · 8 MB piece · 256 MB buf"
+                    ),
+                    preset_card(
+                        LimitPreset::TenGig,
+                        "10G / Max",
+                        "64 req · 16 MB piece · 512 MB buf"
+                    ),
+                ]
+                .spacing(10)
+                .width(Fill),
+                container(
+                    column![
+                        text("Fine-Grained Limits").size(15).color(TEXT_PRIMARY),
                         row![
-                            limits.input(LimitField::Buffers, "Range buffer (bytes)"),
-                            limits.input(LimitField::Piece, "Piece size (bytes)"),
-                            limits.input(
+                            self.limits
+                                .input(LimitField::Requests, "Concurrent requests"),
+                            self.limits
+                                .input(LimitField::PerOrigin, "Requests per origin"),
+                            self.limits.input(LimitField::Timeout, "Timeout (seconds)"),
+                        ]
+                        .spacing(12),
+                        row![
+                            self.limits
+                                .input(LimitField::Buffers, "Range buffer (bytes)"),
+                            self.limits.input(LimitField::Piece, "Piece size (bytes)"),
+                            self.limits.input(
                                 LimitField::Bandwidth,
                                 "Download cap (bytes/s, blank for unlimited)"
                             ),
                         ]
-                        .spacing(10),
+                        .spacing(12),
                         button(if idle {
                             "Apply limits"
                         } else {
-                            "Pause jobs to apply limits"
+                            "Pause queue jobs to apply limits"
                         })
+                        .style(primary_button)
+                        .padding([8, 16])
                         .on_press_maybe((idle && !self.changing).then_some(Message::SaveLimits)),
                     ]
-                    .spacing(8),
+                    .spacing(12),
                 )
-                .padding(12)
-                .style(container::rounded_box),
-            );
-        }
-        content = content.push(add);
-        if !self.runs.is_empty() {
-            content = content.push(text("Command line").size(19));
-            content = self
-                .runs
-                .iter()
-                .fold(content, |content, listed| content.push(run_row(listed)));
-        }
-        content = content.push(text("Queue").size(19));
-        if let Some(error) = self.error.as_deref().or(self.snapshot.notice.as_deref()) {
-            content = content.push(text(error).style(text::danger));
-        }
-        if self.snapshot.jobs.is_empty() {
-            content = content.push(text("No transfers"));
-        } else {
-            content = content.push(scrollable(jobs).height(Fill));
-        }
-
-        container(content)
-            .padding(20)
-            .width(Fill)
-            .height(Fill)
-            .into()
+                .padding(16)
+                .width(Fill)
+                .style(card_style),
+                container(
+                    column![
+                        text("State Directory").size(14).color(TEXT_PRIMARY),
+                        text(self.root.display().to_string())
+                            .size(12)
+                            .color(TEXT_MUTED),
+                    ]
+                    .spacing(4),
+                )
+                .padding(14)
+                .width(Fill)
+                .style(subcard_style),
+            ]
+            .spacing(14),
+        )
+        .height(Fill)
+        .into()
     }
 }
 
-fn run_row(listed: &runs::Listed) -> Element<'_, Message> {
-    let run = &listed.run;
-    let done = run
-        .jobs
-        .iter()
-        .filter(|job| job.state == runs::State::Done)
-        .count();
-    let failed = run
-        .jobs
-        .iter()
-        .filter(|job| job.state == runs::State::Failed)
-        .count();
-    let running = !run.finished && !listed.interrupted;
-    let state = if listed.interrupted {
-        "Interrupted · rerun the same command to resume".to_owned()
-    } else if running {
-        let rate = run.bytes_per_second();
-        let mut state = format!("Downloading · {}/s", human(rate));
-        if let Some(total) = run.total()
-            && rate > 0
-        {
-            state += &format!(" · {} left", eta(total.saturating_sub(run.bytes()) / rate));
-        }
-        state
-    } else if failed > 0 {
-        format!("{failed} failed")
-    } else if done == run.jobs.len() {
-        "Completed".to_owned()
-    } else {
-        "Stopped · rerun the same command to resume".to_owned()
-    };
-    let name = if run.jobs.len() == 1 {
-        run.name.clone()
-    } else {
-        format!("{} · {done}/{} files", run.name, run.jobs.len())
-    };
-    let amount = match run.total() {
-        Some(total) => format!("{} / {}", human(run.bytes()), human(total)),
-        None => human(run.bytes()),
-    };
-    let mut body = column![
-        text(name).size(15),
-        text(state).size(13),
-        text(amount).size(12)
-    ]
-    .spacing(3)
-    .width(Fill);
-    if let Some(total) = run.total().filter(|total| *total > 0) {
-        body = body.push(progress_bar(
-            0.0..=1.0,
-            (run.bytes() as f64 / total as f64).min(1.0) as f32,
-        ));
-    }
-    if run.jobs.len() > 1 {
-        for job in run.jobs.iter().filter(|job| {
-            matches!(
-                job.state,
-                runs::State::Probing | runs::State::Transferring | runs::State::Verifying
-            ) || job.state == runs::State::Failed
-        }) {
-            let file = job
-                .destination
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let line = match (&job.error, job.total) {
-                (Some(error), _) => format!("{file} · {error}"),
-                (None, Some(total)) => format!(
-                    "{file} · {} / {} · {}/s",
-                    human(job.bytes),
-                    human(total),
-                    human(job.bytes_per_second)
-                ),
-                (None, None) => format!("{file} · {}", human(job.bytes)),
-            };
-            body = body.push(text(line).size(12));
+const BG_APP: Color = Color::from_rgb(0.051, 0.065, 0.091);
+const BG_CARD: Color = Color::from_rgb(0.078, 0.098, 0.137);
+const BG_SUBCARD: Color = Color::from_rgb(0.112, 0.145, 0.196);
+const BORDER_SUBTLE: Color = Color::from_rgb(0.17, 0.215, 0.29);
+const ACCENT: Color = Color::from_rgb(0.512, 0.862, 0.732);
+const SUCCESS: Color = Color::from_rgb(0.204, 0.827, 0.600);
+const WARNING: Color = Color::from_rgb(0.984, 0.749, 0.141);
+const DANGER: Color = Color::from_rgb(0.973, 0.443, 0.443);
+const TEXT_PRIMARY: Color = Color::from_rgb(0.945, 0.961, 0.976);
+const TEXT_MUTED: Color = Color::from_rgb(0.616, 0.687, 0.79);
+
+fn nav_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = if active {
+            BG_SUBCARD
+        } else if hovered {
+            BG_CARD
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active { TEXT_PRIMARY } else { TEXT_MUTED },
+            border: Border {
+                color: if active {
+                    BORDER_SUBTLE
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
         }
     }
-    container(body)
-        .width(Fill)
-        .padding(12)
-        .style(container::rounded_box)
+}
+
+fn app_background(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_APP)),
+        text_color: Some(TEXT_PRIMARY),
+        ..Default::default()
+    }
+}
+
+fn metric_card<'a>(
+    label: &'a str,
+    value: String,
+    subtitle: String,
+    accent: Color,
+) -> Element<'a, Message> {
+    container(
+        column![
+            text(label).size(11).color(TEXT_MUTED),
+            text(value).size(20).color(accent),
+            text(subtitle).size(12).color(TEXT_MUTED),
+        ]
+        .spacing(3),
+    )
+    .padding([10, 14])
+    .width(Fill)
+    .style(card_style)
+    .into()
+}
+
+fn throughput_chart(history: &VecDeque<u64>, peak: u64, height: f32) -> Element<'static, Message> {
+    let scale = peak.max(1);
+    let mut bars = row![].spacing(3).height(Length::Fixed(height)).width(Fill);
+    for _ in history.len()..HISTORY_SAMPLES {
+        bars = bars.push(space().width(Fill));
+    }
+    for &sample in history {
+        let ratio = ((sample as f64 / scale as f64) * 100.0).round() as u16;
+        let filled = ratio.clamp(if sample > 0 { 6 } else { 2 }, 100);
+        let empty = 100u16.saturating_sub(filled);
+        let color = if sample == 0 {
+            BORDER_SUBTLE
+        } else if ratio >= 75 {
+            SUCCESS
+        } else {
+            ACCENT
+        };
+        let mut bar_col = column![].width(Fill).height(Fill);
+        if empty > 0 {
+            bar_col = bar_col.push(space().height(Length::FillPortion(empty)));
+        }
+        bar_col = bar_col.push(
+            container(space())
+                .width(Fill)
+                .height(Length::FillPortion(filled))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(color)),
+                    border: Border {
+                        radius: 2.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+        );
+        bars = bars.push(bar_col);
+    }
+    if height <= 32. {
+        return bars.into();
+    }
+    container(
+        column![
+            row![
+                text("THROUGHPUT HISTORY")
+                    .size(11)
+                    .color(TEXT_MUTED)
+                    .width(Fill),
+                text(if peak > 0 {
+                    format!("scale: {}/s", human(peak))
+                } else {
+                    "waiting for traffic".to_owned()
+                })
+                .size(11)
+                .color(TEXT_MUTED),
+            ]
+            .align_y(iced::Center),
+            bars,
+        ]
+        .spacing(6),
+    )
+    .padding([10, 14])
+    .width(Fill)
+    .style(card_style)
+    .into()
+}
+
+fn card_style(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_CARD)),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn subcard_style(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_SUBCARD)),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn pill(label: impl Into<String>, accent: Color) -> Element<'static, Message> {
+    let bg = Color { a: 0.14, ..accent };
+    let border = Color { a: 0.45, ..accent };
+    container(text(label.into()).size(11).color(accent))
+        .padding([3, 8])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..Default::default()
+        })
         .into()
+}
+
+fn bar_style(accent: Color) -> impl Fn(&Theme) -> progress_bar::Style {
+    move |_| progress_bar::Style {
+        background: Background::Color(BG_SUBCARD),
+        bar: Background::Color(accent),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 0.5,
+            radius: 999.0.into(),
+        },
+    }
+}
+
+fn primary_button(_: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => Color::from_rgb(0.62, 0.92, 0.80),
+        button::Status::Pressed => Color::from_rgb(0.42, 0.75, 0.63),
+        button::Status::Disabled => BG_SUBCARD,
+        button::Status::Active => ACCENT,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: if status == button::Status::Disabled {
+            TEXT_MUTED
+        } else {
+            BG_APP
+        },
+        border: Border {
+            radius: 7.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn ghost_button(_: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => BG_SUBCARD,
+        button::Status::Pressed => BORDER_SUBTLE,
+        _ => BG_CARD,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: TEXT_PRIMARY,
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn danger_button(_: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => Color { a: 0.24, ..DANGER },
+        _ => Color { a: 0.12, ..DANGER },
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: DANGER,
+        border: Border {
+            color: Color { a: 0.45, ..DANGER },
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        ..Default::default()
+    }
 }
 
 fn human(bytes: u64) -> String {
@@ -730,88 +1874,6 @@ fn eta(seconds: u64) -> String {
     }
 }
 
-fn job_row(entry: &Row) -> Element<'_, Message> {
-    let label = match entry.status {
-        Status::Queued => "Queued",
-        Status::Running => match entry.progress.as_ref().map(|progress| progress.phase) {
-            Some(Phase::Probing) | None => "Connecting",
-            Some(Phase::Transferring) => "Downloading",
-            Some(Phase::Verifying) => "Verifying",
-            Some(Phase::Seeding) => "Seeding",
-        },
-        Status::Pausing => "Saving progress",
-        Status::Paused => "Paused",
-        Status::Completed => "Completed",
-        Status::Failed => "Failed",
-    };
-    let details = if entry.needs_source && matches!(entry.status, Status::Paused | Status::Failed) {
-        "Enter a fresh URL above to resume".to_owned()
-    } else {
-        entry.detail.clone().unwrap_or_default()
-    };
-    let mut identity = column![
-        text(entry.destination.display().to_string()).size(15),
-        text(label).size(13)
-    ]
-    .spacing(3)
-    .width(Fill);
-    if !details.is_empty() {
-        identity = identity.push(text(details).size(13));
-    }
-    if let Some(progress) = &entry.progress {
-        let bytes = match progress.total {
-            Some(total) => format!("{} / {} bytes", progress.bytes, total),
-            None => format!("{} bytes", progress.bytes),
-        };
-        identity = identity.push(text(bytes).size(12));
-        if progress.peer_bytes > 0
-            || progress.uploaded_bytes > 0
-            || progress.peer_listener.is_some()
-        {
-            identity = identity.push(
-                text(format!(
-                    "From peers: {} bytes · Uploaded: {} bytes",
-                    progress.peer_bytes, progress.uploaded_bytes
-                ))
-                .size(12),
-            );
-        }
-        if let Some(address) = progress.peer_listener {
-            identity = identity.push(text(format!("Peer listener: {address}")).size(12));
-        }
-        for source in &progress.sources {
-            let kind = if source.peer { "Peer" } else { "Origin" };
-            identity = identity
-                .push(text(format!("{kind} {} · {} bytes", source.origin, source.bytes)).size(12));
-        }
-        if let Some(total) = progress.total.filter(|total| *total > 0) {
-            identity = identity.push(progress_bar(
-                0.0..=1.0,
-                (progress.bytes as f64 / total as f64).min(1.0) as f32,
-            ));
-        }
-    }
-
-    let mut row = row![identity].spacing(8).align_y(iced::Center);
-    if matches!(entry.status, Status::Queued | Status::Running) {
-        row = row.push(button("Pause").on_press(Message::Pause(entry.id)));
-    }
-    if entry.status == Status::Running && entry.sharing_enabled {
-        row = row.push(button("Stop sharing").on_press(Message::StopSharing(entry.id)));
-    }
-    if matches!(entry.status, Status::Paused | Status::Failed) {
-        row = row.push(button("Resume").on_press(Message::Resume(entry.id)));
-    }
-    if !matches!(entry.status, Status::Pausing | Status::Running) {
-        row = row.push(button("Remove from queue").on_press(Message::Remove(entry.id)));
-    }
-    container(row)
-        .width(Fill)
-        .padding(12)
-        .style(container::rounded_box)
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,10 +1882,13 @@ mod tests {
     fn queue_row_shows_peer_origin_and_offers_upload_revocation() {
         let row = Row {
             id: 19,
+            batch: None,
+            length: None,
             destination: PathBuf::from("artifact"),
             status: Status::Running,
             detail: None,
             progress: Some(synkrisis::Progress {
+                piece_map: None,
                 phase: Phase::Seeding,
                 bytes: 8,
                 reused_bytes: 0,
@@ -840,7 +1905,7 @@ mod tests {
             needs_source: false,
             sharing_enabled: true,
         };
-        let mut simulator = iced_test::simulator(job_row(&row));
+        let mut simulator = iced_test::simulator(inspector::file_actions(&row));
         assert!(simulator.find("Seeding").is_ok());
         assert!(
             simulator
@@ -859,6 +1924,9 @@ mod tests {
     #[test]
     fn a_running_cli_batch_shows_rate_progress_and_its_active_files() {
         let job = |name: &str, state, bytes, rate| runs::RunJob {
+            uploaded_bytes: 0,
+            sources: vec![],
+            piece_map: None,
             destination: PathBuf::from("/data/models/x").join(name),
             state,
             bytes,
@@ -883,15 +1951,6 @@ mod tests {
             },
             interrupted: false,
         };
-        let mut simulator = iced_test::simulator(run_row(&listed));
-        assert!(simulator.find("qwen · 1/2 files").is_ok());
-        assert!(simulator.find("Downloading · 40.0 MB/s · 37s left").is_ok());
-        assert!(simulator.find("2.5 GB / 4.0 GB").is_ok());
-        assert!(
-            simulator
-                .find("b.gguf · 500.0 MB / 2.0 GB · 40.0 MB/s")
-                .is_ok()
-        );
-        assert!(simulator.find("a.gguf · 2.0 GB / 2.0 GB · 0 B/s").is_err());
+        inspector::check_run(&listed);
     }
 }

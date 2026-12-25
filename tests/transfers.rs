@@ -863,9 +863,9 @@ struct DesktopProcess(std::process::Child);
 #[cfg(feature = "desktop")]
 impl DesktopProcess {
     fn start(root: &std::path::Path) -> Self {
-        let executable = std::env::var_os("SYNKRISIS_TEST_DESKTOP_BINARY")
+        let executable = std::env::var_os("SYNKRISIS_TEST_QUEUE_BINARY")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_synkrisis-desktop")));
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_synkrisis-queue")));
         Self(
             std::process::Command::new(executable)
                 .args(["--serve", "--state-dir"])
@@ -1388,6 +1388,11 @@ async fn uploads_only_durable_pieces_during_transfer_and_does_not_seed_by_defaul
         .unwrap();
     let first = client.get(format!("{url}/0")).send().await.unwrap();
     assert!(first.status().is_success());
+    let header = first.headers()["x-synkrisis-have"].to_str().unwrap();
+    assert_eq!(
+        header,
+        format!("f{}", "0".repeat(piece_hashes().sha256.len() - 1))
+    );
     assert_eq!(&first.bytes().await.unwrap()[..], &DATA[..8]);
     let missing = client.get(format!("{url}/1")).send().await.unwrap();
     assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);

@@ -202,7 +202,14 @@ pub(crate) async fn download(
                 data.len() == bytes && format!("{:x}", Sha256::digest(&data)) == expected,
                 "peer piece failed verification"
             );
+            let coverage = response
+                .headers()
+                .get("x-synkrisis-have")
+                .filter(|v| v.len() <= crate::pieces::CELLS)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             Ok::<_, anyhow::Error>(ReceivedPiece {
+                coverage,
                 bytes: data,
                 origin: url.origin().ascii_serialization(),
                 peer: true,
@@ -217,6 +224,7 @@ pub(crate) async fn download(
 }
 
 struct Availability {
+    map: crate::pieces::Map,
     pieces: Vec<bool>,
     seeding: bool,
 }
@@ -262,6 +270,7 @@ impl Server {
             policy: config.clone(),
             file: Mutex::new(File::open(path).await?),
             available: RwLock::new(Availability {
+                map: crate::pieces::Map::ranges(&complete, pieces.bytes as u64, true, 0),
                 pieces: complete,
                 seeding,
             }),
@@ -282,17 +291,19 @@ impl Server {
     }
 
     pub(crate) fn durable(&self, index: usize) {
-        self.data
-            .available
-            .write()
-            .expect("peer availability")
-            .pieces[index] = true;
+        let mut available = self.data.available.write().expect("peer availability");
+        if !available.pieces[index] {
+            available.pieces[index] = true;
+            available.map.add(index);
+        }
     }
 
     pub(crate) fn begin_seeding(&self) {
         let mut state = self.data.available.write().expect("peer availability");
         state.seeding = true;
         state.pieces.fill(true);
+        state.map =
+            crate::pieces::Map::ranges(&state.pieces, self.data.pieces.bytes as u64, true, 0);
     }
 
     pub(crate) fn bytes(&self) -> u64 {
@@ -382,6 +393,12 @@ async fn read_piece(
     if format!("{:x}", Sha256::digest(&piece)) != data.pieces.sha256[index] {
         return Err(StatusCode::CONFLICT);
     }
+    let coverage = data
+        .available
+        .read()
+        .expect("peer availability")
+        .map
+        .header();
     let stream = futures_util::stream::unfold(
         Upload {
             data,
@@ -392,7 +409,13 @@ async fn read_piece(
         Upload::chunk,
     );
     Ok((
-        [(CONTENT_LENGTH, size.to_string())],
+        [
+            (CONTENT_LENGTH, size.to_string()),
+            (
+                axum::http::HeaderName::from_static("x-synkrisis-have"),
+                coverage,
+            ),
+        ],
         Body::from_stream(stream),
     )
         .into_response())

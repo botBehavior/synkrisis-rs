@@ -36,6 +36,10 @@ pub struct Settings {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Row {
+    #[serde(default)]
+    pub batch: Option<u64>,
+    #[serde(default)]
+    pub length: Option<u64>,
     pub id: u64,
     pub destination: PathBuf,
     pub status: Status,
@@ -55,6 +59,8 @@ pub struct Snapshot {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SavedJob {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<u64>,
     id: u64,
     destination: PathBuf,
     sources: Vec<String>,
@@ -253,6 +259,8 @@ impl Queue {
                 .iter()
                 .map(|job| Row {
                     id: job.id,
+                    batch: job.batch,
+                    length: job.length,
                     destination: job.destination.clone(),
                     status: job.status,
                     detail: job.detail.clone(),
@@ -314,6 +322,7 @@ impl Queue {
     pub fn add(&self, jobs: Vec<Job>) -> Result<()> {
         ensure!(!jobs.is_empty(), "no jobs to add");
         self.change(|document| {
+            let batch = (jobs.len() > 1).then_some(document.next_id);
             for mut job in jobs {
                 ensure!(
                     !job.sources.is_empty() || job.peer.receive || job.peer.seed_after,
@@ -335,6 +344,7 @@ impl Queue {
                 let id = document.next_id;
                 document.next_id = id.checked_add(1).context("job identifiers exhausted")?;
                 document.jobs.push(SavedJob {
+                    batch,
                     id,
                     destination: job.destination,
                     sources: job.sources.iter().map(Url::to_string).collect(),
@@ -549,6 +559,7 @@ impl Queue {
             if let Ok(job) = find(&mut state.document, id) {
                 let (status, detail) = match result {
                     Ok(receipt) => {
+                        job.length = Some(receipt.bytes);
                         let verification = if receipt.sha256_verified {
                             "SHA-256 verified"
                         } else if receipt.piece_hashes_verified {

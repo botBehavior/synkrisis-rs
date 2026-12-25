@@ -1,15 +1,21 @@
+pub mod artifact;
 mod checkpoint;
 pub mod control;
+pub mod desk;
 pub mod gate;
 mod http;
 mod http_budget;
 pub mod hub;
 mod network;
 pub use network::Network;
+pub mod index;
 pub mod manifest;
 pub mod peer;
+pub mod pieces;
 pub mod queue;
+pub mod registry;
 pub mod runs;
+pub mod sharing;
 pub mod torrent;
 
 use anyhow::{Context, Result, ensure};
@@ -20,11 +26,12 @@ use sha2::{Digest, Sha256};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::{
     fs::{File, OpenOptions},
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter, SeekFrom},
     sync::Semaphore,
 };
 pub use tokio_util::sync::CancellationToken;
@@ -109,6 +116,8 @@ pub struct SourceProgress {
 
 #[derive(Debug, Clone, serde::Deserialize, Serialize)]
 pub struct Progress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piece_map: Option<pieces::Map>,
     pub phase: Phase,
     pub bytes: u64,
     pub reused_bytes: u64,
@@ -122,6 +131,7 @@ pub struct Progress {
 impl Progress {
     fn new(phase: Phase, bytes: u64, reused_bytes: u64, total: Option<u64>) -> Self {
         Self {
+            piece_map: None,
             phase,
             bytes,
             reused_bytes,
@@ -155,6 +165,7 @@ impl Progress {
 }
 
 pub(crate) struct ReceivedPiece {
+    coverage: Option<String>,
     bytes: Vec<u8>,
     origin: String,
     peer: bool,
@@ -229,16 +240,16 @@ impl Engine {
 
     pub fn with_network(options: Options, network: Network) -> Result<Self> {
         ensure!(
-            options.requests > 0 && options.requests <= 128,
-            "request limit must be between 1 and 128"
+            options.requests > 0 && options.requests <= 1024,
+            "request limit must be between 1 and 1024"
         );
         ensure!(
-            (1..=128).contains(&options.requests_per_origin),
-            "per-origin request limit must be between 1 and 128"
+            (1..=1024).contains(&options.requests_per_origin),
+            "per-origin request limit must be between 1 and 1024"
         );
         ensure!(
-            options.buffer_bytes <= 256 * 1024 * 1024,
-            "range buffer limit exceeds 256 MiB"
+            options.buffer_bytes <= 2 * 1024 * 1024 * 1024,
+            "range buffer limit exceeds 2 GiB"
         );
         ensure!(
             (1..=options.buffer_bytes).contains(&options.piece_bytes),
@@ -249,14 +260,22 @@ impl Engine {
             "bandwidth limit must be positive"
         );
         ensure!(!options.timeout.is_zero(), "timeout must be positive");
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(options.timeout)
-            .read_timeout(options.timeout)
-            .build()?;
+        let pool_size = options.requests.clamp(1, 8);
+        let mut clients = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            clients.push(
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(options.timeout)
+                    .read_timeout(options.timeout)
+                    .pool_max_idle_per_host(options.requests_per_origin.max(16))
+                    .tcp_nodelay(true)
+                    .build()?,
+            );
+        }
         Ok(Self {
-            http: http_budget::Http::new(
-                client,
+            http: http_budget::Http::with_clients(
+                clients,
                 options.requests,
                 options.requests_per_origin,
                 network,
@@ -528,10 +547,11 @@ impl Engine {
         }
         transfer.check()?;
         state.clear().await?;
-        let mut file = File::create_new(&state.part).await?;
+        let mut file = BufWriter::with_capacity(1024 * 1024, File::create_new(&state.part).await?);
         let mut progress = Progress::new(Phase::Transferring, 0, 0, expected);
         transfer.notify_peer(&progress, None);
         let origin = response.url().origin().ascii_serialization();
+        let mut last_notify = Instant::now();
         while let Some(chunk) = transfer.wait(self.http.read_chunk(response)).await? {
             let next = progress
                 .bytes
@@ -543,14 +563,19 @@ impl Engine {
             );
             file.write_all(&chunk).await?;
             progress.received(&origin, false, chunk.len());
-            transfer.notify_peer(&progress, None);
+            if last_notify.elapsed() >= Duration::from_millis(100) {
+                transfer.notify_peer(&progress, None);
+                last_notify = Instant::now();
+            }
         }
+        transfer.notify_peer(&progress, None);
         ensure!(
             expected.is_none_or(|size| progress.bytes == size),
             "incomplete response"
         );
         drop(network);
-        file.sync_all().await?;
+        file.flush().await?;
+        file.get_ref().sync_all().await?;
         drop(file);
         let receipt = finish(state, job, progress, hash, transfer).await?;
         seed(job, receipt, None, transfer).await
@@ -637,9 +662,16 @@ impl Engine {
             .as_ref()
             .map(|pieces| peer::artifact_id(length, pieces));
         let mut snapshot = Progress::new(Phase::Transferring, reused, reused, Some(length));
+        snapshot.piece_map = Some(pieces::Map::ranges(
+            &saved.complete,
+            piece_bytes,
+            job.pieces.is_some(),
+            ranges.len(),
+        ));
         transfer.notify_peer(&snapshot, server.as_ref());
         let peer_budget = &Semaphore::new(job.peer.receive_requests);
         let pin_source = hash.is_none() && job.pieces.is_none();
+        let std_file = Arc::new(file.into_std().await);
         let missing: Vec<_> = saved
             .complete
             .iter()
@@ -649,6 +681,7 @@ impl Engine {
         let mut pending = stream::iter(missing)
             .map(|index| {
                 let artifact = artifact.as_deref();
+                let std_file = Arc::clone(&std_file);
                 async move {
                     let start = index as u64 * piece_bytes;
                     let end = start + piece_bytes.min(length - start) - 1;
@@ -688,36 +721,76 @@ impl Engine {
                             .await?
                         }
                     };
-                    Ok::<_, anyhow::Error>((index, start, data, buffer))
+                    let written = data.bytes.len();
+                    let origin = data.origin;
+                    let peer = data.peer;
+                    let bytes = data.bytes;
+                    tokio::task::spawn_blocking(move || write_all_at(&std_file, &bytes, start))
+                        .await??;
+                    drop(buffer);
+                    Ok::<_, anyhow::Error>((index, origin, peer, written, data.coverage))
                 }
             })
             .buffer_unordered(transfer.piece_tasks);
 
         let mut tick = tokio::time::interval(Duration::from_millis(200));
+        let mut unsaved_pieces = 0usize;
+        let mut last_checkpoint = Instant::now();
+        let mut pending_durable: Vec<usize> = Vec::new();
         loop {
             let result = tokio::select! {
-                result = transfer.wait(async { pending.next().await.transpose() }) => result?,
+                result = transfer.wait(async { pending.next().await.transpose() }) => result,
                 _ = tick.tick(), if server.is_some() => {
                     transfer.notify_peer(&snapshot, server.as_ref());
                     continue;
                 }
             };
-            let Some((index, start, data, _buffer)) = result else {
-                break;
+            let item = match result {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(error) => {
+                    if unsaved_pieces > 0 {
+                        let sync_file = Arc::clone(&std_file);
+                        tokio::task::spawn_blocking(move || sync_file.sync_data()).await??;
+                        state.save(&saved).await?;
+                    }
+                    return Err(error);
+                }
             };
-            file.seek(SeekFrom::Start(start)).await?;
-            file.write_all(&data.bytes).await?;
-            file.sync_data().await?;
-            saved.complete[index] = true;
-            state.save(&saved).await?;
-            if let Some(server) = &server {
-                server.durable(index);
+            let (index, origin, peer, written, coverage) = item;
+            if let Some(map) = &mut snapshot.piece_map {
+                map.add(index);
+                if peer {
+                    map.observe(coverage)
+                }
             }
-            snapshot.received(&data.origin, data.peer, data.bytes.len());
+            saved.complete[index] = true;
+            unsaved_pieces += 1;
+            if server.is_some() {
+                pending_durable.push(index);
+            }
+            if unsaved_pieces >= 32
+                || last_checkpoint.elapsed() >= Duration::from_secs(2)
+                || server.is_some()
+            {
+                let sync_file = Arc::clone(&std_file);
+                tokio::task::spawn_blocking(move || sync_file.sync_data()).await??;
+                state.save(&saved).await?;
+                unsaved_pieces = 0;
+                last_checkpoint = Instant::now();
+                if let Some(server) = &server {
+                    for durable_index in pending_durable.drain(..) {
+                        server.durable(durable_index);
+                    }
+                }
+            }
+            snapshot.received(&origin, peer, written);
             transfer.notify_peer(&snapshot, server.as_ref());
         }
-        file.sync_all().await?;
-        drop(file);
+        let sync_file = Arc::clone(&std_file);
+        tokio::task::spawn_blocking(move || sync_file.sync_all()).await??;
+        drop(pending);
+        drop(std_file);
         let uploaded = server.as_ref().map_or(0, peer::Server::bytes);
         if !job.peer.seed_after {
             // End upload before publishing a completed download.
@@ -802,6 +875,7 @@ async fn seed(
     while !server.exhausted() {
         transfer.notify_peer(
             &Progress {
+                piece_map: None,
                 phase: Phase::Seeding,
                 bytes: receipt.bytes,
                 reused_bytes: receipt.reused_bytes,
@@ -860,48 +934,90 @@ async fn verify(
     if hash.is_none() && pieces.is_none() {
         return Ok(());
     }
-    let mut file = File::open(path).await?;
-    let mut buffer = vec![0; 128 * 1024];
-    let mut all = Sha256::new();
-    if let Some(pieces) = pieces {
-        ensure!(
-            length.div_ceil(pieces.bytes as u64) == pieces.sha256.len() as u64,
-            "piece hash count differs from the artifact length"
-        );
-        let mut remaining = length;
-        for (index, expected) in pieces.sha256.iter().enumerate() {
-            let mut piece = Sha256::new();
-            let mut size = remaining.min(pieces.bytes as u64);
-            remaining -= size;
-            while size > 0 {
-                let want = size.min(buffer.len() as u64) as usize;
-                file.read_exact(&mut buffer[..want]).await?;
-                piece.update(&buffer[..want]);
-                if hash.is_some() {
-                    all.update(&buffer[..want]);
-                }
-                size -= want as u64;
-            }
+    let path = path.to_owned();
+    let hash = hash.map(str::to_owned);
+    let pieces = pieces.cloned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&path)?;
+        let mut buffer = vec![0; 2 * 1024 * 1024];
+        let mut all = Sha256::new();
+        if let Some(pieces) = &pieces {
             ensure!(
-                format!("{:x}", piece.finalize()) == *expected,
-                "SHA-256 mismatch for staged piece {}",
-                index + 1
+                length.div_ceil(pieces.bytes as u64) == pieces.sha256.len() as u64,
+                "piece hash count differs from the artifact length"
+            );
+            let mut remaining = length;
+            for (index, expected) in pieces.sha256.iter().enumerate() {
+                let mut piece = Sha256::new();
+                let mut size = remaining.min(pieces.bytes as u64);
+                remaining -= size;
+                while size > 0 {
+                    let want = size.min(buffer.len() as u64) as usize;
+                    file.read_exact(&mut buffer[..want])?;
+                    piece.update(&buffer[..want]);
+                    if hash.is_some() {
+                        all.update(&buffer[..want]);
+                    }
+                    size -= want as u64;
+                }
+                ensure!(
+                    format!("{:x}", piece.finalize()) == *expected,
+                    "SHA-256 mismatch for staged piece {}",
+                    index + 1
+                );
+            }
+        } else {
+            loop {
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                all.update(&buffer[..count]);
+            }
+        }
+        if let Some(expected) = &hash {
+            ensure!(
+                format!("{:x}", all.finalize()) == *expected,
+                "SHA-256 mismatch for staged artifact"
             );
         }
-    } else {
-        loop {
-            let count = file.read(&mut buffer).await?;
-            if count == 0 {
-                break;
+        Ok(())
+    })
+    .await?
+}
+
+fn write_all_at(file: &std::fs::File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !data.is_empty() {
+            let written = file.write_at(data, offset)?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
             }
-            all.update(&buffer[..count]);
+            data = &data[written..];
+            offset += written as u64;
         }
+        Ok(())
     }
-    if let Some(expected) = hash {
-        ensure!(
-            format!("{:x}", all.finalize()) == expected,
-            "SHA-256 mismatch for staged artifact"
-        );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !data.is_empty() {
+            let written = file.seek_write(data, offset)?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            data = &data[written..];
+            offset += written as u64;
+        }
+        Ok(())
     }
-    Ok(())
 }

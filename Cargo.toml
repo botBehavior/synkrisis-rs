@@ -18,13 +18,20 @@ quick-xml = { version = "0.39", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
 sha2 = "0.10"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
-librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
 
 [features]
-desktop = ["dep:iced"]
+desktop = ["dep:iced", "dep:bytemuck"]
+lens = ["desktop"]
+
+[dependencies.bytemuck]
+version = "1"
+features = ["derive"]
+optional = true
 
 [dependencies.directories]
 version = "6"
@@ -32,13 +39,23 @@ version = "6"
 [dependencies.iced]
 version = "0.14"
 default-features = false
-features = ["tiny-skia", "tokio", "wayland", "x11"]
+features = ["wgpu", "tiny-skia", "tokio", "wayland", "x11", "canvas", "advanced"]
 optional = true
 
 [[bin]]
-name = "synkrisis-desktop"
+name = "synkrisis-queue"
 path = "src/bin/desktop.rs"
 required-features = ["desktop"]
+
+[[bin]]
+name = "synkrisis-desktop"
+path = "src/bin/window/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "synkrisis-lens"
+path = "src/bin/lens/main.rs"
+required-features = ["lens"]
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"
@@ -51,3 +68,6 @@ libc = "0.2"
 iced_test = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[profile.release]
+debug = 1

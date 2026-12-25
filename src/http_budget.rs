@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -17,7 +20,8 @@ use tokio::{
 use crate::Network;
 
 pub struct Http {
-    client: Client,
+    clients: Vec<Client>,
+    next_client: AtomicUsize,
     requests: Arc<Semaphore>,
     per_origin: usize,
     origins: Mutex<HashMap<String, Weak<Semaphore>>>,
@@ -32,6 +36,7 @@ pub struct TransferResponse {
 }
 
 impl Http {
+    #[cfg(test)]
     pub fn new(
         client: Client,
         requests: usize,
@@ -39,8 +44,20 @@ impl Http {
         network: Network,
         bandwidth: Option<u64>,
     ) -> Self {
+        Self::with_clients(vec![client], requests, per_origin, network, bandwidth)
+    }
+
+    pub fn with_clients(
+        clients: Vec<Client>,
+        requests: usize,
+        per_origin: usize,
+        network: Network,
+        bandwidth: Option<u64>,
+    ) -> Self {
+        assert!(!clients.is_empty(), "Http requires at least one client");
         Self {
-            client,
+            clients,
+            next_client: AtomicUsize::new(0),
             requests: Arc::new(Semaphore::new(requests)),
             per_origin,
             origins: Mutex::new(HashMap::new()),
@@ -159,8 +176,9 @@ impl Http {
                     break permits;
                 }
             };
-            let mut request = self
-                .client
+            let client = &self.clients
+                [self.next_client.fetch_add(1, Ordering::Relaxed) % self.clients.len()];
+            let mut request = client
                 .get(url.clone())
                 .header(ACCEPT_ENCODING, HeaderValue::from_static("identity"))
                 .headers(headers.clone());

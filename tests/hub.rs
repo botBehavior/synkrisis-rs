@@ -114,6 +114,21 @@ fn fake_hub() -> FakeHub {
                         "lfs": {"oid": "*".repeat(64), "size": WEIGHTS.len(), "pointerSize": 136}}])
                     .to_string(),
                 );
+            } else if path == "/api/models/org/noted/revision/main" {
+                json(&mut stream, format!("{{\"sha\":\"{COMMIT}\"}}"));
+            } else if path == format!("/api/models/org/noted/tree/{COMMIT}") {
+                json(
+                    &mut stream,
+                    serde_json::json!([{"type": "file", "path": ".synkrisis.json", "size": CONFIG.len()}])
+                        .to_string(),
+                );
+            } else if path == format!("/org/noted/resolve/{COMMIT}/.synkrisis.json") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    CONFIG.len()
+                );
+                let _ = stream.write_all(CONFIG);
             } else if path == "/api/models/org/repo/revision/main" {
                 json(&mut stream, format!("{{\"sha\":\"{COMMIT}\"}}"));
             } else if path == format!("/api/models/org/repo/tree/{COMMIT}") {
@@ -266,4 +281,16 @@ fn a_gated_repo_says_what_is_missing_and_fetches_nothing() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("Accept the terms"));
     assert!(hub.downloads.lock().unwrap().is_empty());
     assert!(!scratch.0.join("gated").exists());
+}
+
+#[test]
+fn a_release_that_ships_its_own_note_keeps_it() {
+    let (scratch, state) = (Scratch::new(), Scratch::new());
+    let hub = fake_hub();
+    synkrisis(&hub, &state.0, &scratch.0, &["org/noted"]);
+    let repo = scratch.0.join("noted");
+    assert_eq!(fs::read(repo.join(".synkrisis.json")).unwrap(), CONFIG);
+    let ours: serde_json::Value =
+        serde_json::from_slice(&fs::read(repo.join(".synkrisis-pull.json")).unwrap()).unwrap();
+    assert_eq!(ours["repo"], "org/noted");
 }

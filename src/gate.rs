@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::fs::File;
-use tokio::io::AsyncReadExt;
 
 /// Files over this size are delivered, but warned about.
 pub const BIG_FILE_BYTES: u64 = 20 << 30;
@@ -57,7 +55,10 @@ impl Kind {
     }
 
     fn archive(self) -> bool {
-        matches!(self, Self::Zip | Self::Rar | Self::SevenZ | Self::Gzip | Self::Xz | Self::Zstd)
+        matches!(
+            self,
+            Self::Zip | Self::Rar | Self::SevenZ | Self::Gzip | Self::Xz | Self::Zstd
+        )
     }
 
     fn executable(self) -> bool {
@@ -73,7 +74,10 @@ pub fn sniff(head: &[u8]) -> Kind {
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
         return Kind::Mp4;
     }
-    if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") || head.starts_with(b"PK\x07\x08") {
+    if head.starts_with(b"PK\x03\x04")
+        || head.starts_with(b"PK\x05\x06")
+        || head.starts_with(b"PK\x07\x08")
+    {
         return Kind::Zip;
     }
     if head.starts_with(b"Rar!\x1a\x07") {
@@ -226,30 +230,42 @@ pub struct Inspection {
 }
 
 pub async fn inspect(path: &Path, scan: &str) -> Result<Inspection> {
-    let mut file = File::open(path).await.with_context(|| format!("open {}", path.display()))?;
-    let mut head = vec![0; HEAD_BYTES];
-    let first = file.read(&mut head).await?;
-    let mut hash = Sha256::new();
-    let mut bytes = first as u64;
-    hash.update(&head[..first]);
-    let mut buffer = vec![0; 128 * 1024];
-    loop {
-        let count = file.read(&mut buffer).await?;
-        if count == 0 {
-            break;
+    let path = path.to_owned();
+    let scan = scan.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file =
+            std::fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let mut head = vec![0; HEAD_BYTES];
+        let first = file.read(&mut head)?;
+        let mut hash = Sha256::new();
+        let mut bytes = first as u64;
+        hash.update(&head[..first]);
+        let mut buffer = vec![0; 2 * 1024 * 1024];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&buffer[..count]);
+            bytes += count as u64;
         }
-        hash.update(&buffer[..count]);
-        bytes += count as u64;
-    }
-    head.truncate(first);
-    let kind = sniff(&head);
-    Ok(Inspection {
-        bytes,
-        sha256: format!("{:x}", hash.finalize()),
-        kind,
-        scan: scan.to_owned(),
-        verdict: judge(kind, path.extension().and_then(|e| e.to_str()), bytes, scan),
+        head.truncate(first);
+        let kind = sniff(&head);
+        Ok(Inspection {
+            bytes,
+            sha256: format!("{:x}", hash.finalize()),
+            kind,
+            verdict: judge(
+                kind,
+                path.extension().and_then(|e| e.to_str()),
+                bytes,
+                &scan,
+            ),
+            scan,
+        })
     })
+    .await?
 }
 
 /// Scan one file with clamscan when it is on PATH. Absence is recorded, not failed.
@@ -260,6 +276,7 @@ pub async fn scan_file(path: &Path, clamscan: Option<&Path>) -> Result<String> {
     let output = tokio::process::Command::new(clamscan)
         .arg("--no-summary")
         .arg(path)
+        .kill_on_drop(true)
         .output()
         .await;
     match output {
@@ -274,11 +291,56 @@ pub async fn scan_file(path: &Path, clamscan: Option<&Path>) -> Result<String> {
                     .unwrap_or_else(|| "infected".into());
                 Ok(format!("infected: {hit}"))
             }
-            other => Ok(format!("error (exit {})", other.map_or("signal".into(), |code| code.to_string()))),
+            other => Ok(format!(
+                "error (exit {})",
+                other.map_or("signal".into(), |code| code.to_string())
+            )),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("unavailable".into()),
         Err(error) => Err(error).context("run clamscan"),
     }
+}
+
+/// Scan many files in one run, because loading the signatures takes far longer than most
+/// files do. Answers come in the order asked. A file the scanner didn't clear by name is
+/// scanned by itself, so nothing passes on the strength of a run it was only part of.
+pub async fn scan_files(paths: &[PathBuf], clamscan: Option<&Path>) -> Result<Vec<String>> {
+    let mut clean = std::collections::HashSet::new();
+    let named = |path: &PathBuf| {
+        path.to_str()
+            .map(str::to_owned)
+            .filter(|p| !p.contains('\n'))
+    };
+    if let Some(clamscan) = clamscan.filter(|_| paths.len() > 1) {
+        let list: Vec<String> = paths.iter().filter_map(named).collect();
+        let folder = std::env::temp_dir();
+        let file = folder.join(format!("synkrisis-scan-{}", crate::sharing::nonce()?));
+        tokio::fs::write(&file, list.join("\n") + "\n").await?;
+        let output = tokio::process::Command::new(clamscan)
+            .arg("--no-summary")
+            .arg(format!("--file-list={}", file.display()))
+            .kill_on_drop(true)
+            .output()
+            .await;
+        let _ = tokio::fs::remove_file(&file).await;
+        if let Ok(output) = output {
+            clean.extend(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|line| line.strip_suffix(": OK"))
+                    .map(str::to_owned),
+            );
+        }
+    }
+    let mut results = Vec::with_capacity(paths.len());
+    for path in paths {
+        results.push(if named(path).is_some_and(|p| clean.contains(&p)) {
+            "clean".into()
+        } else {
+            scan_file(path, clamscan).await?
+        });
+    }
+    Ok(results)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -343,7 +405,10 @@ impl Receipt {
     }
 
     pub fn failed(&self) -> Vec<&FileReport> {
-        self.files.iter().filter(|file| file.verdict == "fail").collect()
+        self.files
+            .iter()
+            .filter(|file| file.verdict == "fail")
+            .collect()
     }
 }
 
@@ -367,11 +432,17 @@ mod tests {
         assert_eq!(sniff(b"Rar!\x1a\x07\x00"), Kind::Rar);
         assert_eq!(sniff(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]), Kind::SevenZ);
         assert_eq!(sniff(&[0x1f, 0x8b, 8, 0]), Kind::Gzip);
-        assert_eq!(sniff(&[0xfd, b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, 0]), Kind::Xz);
+        assert_eq!(
+            sniff(&[0xfd, b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, 0]),
+            Kind::Xz
+        );
         assert_eq!(sniff(&[0x28, 0xb5, 0x2f, 0xfd]), Kind::Zstd);
         assert_eq!(sniff(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]), Kind::Elf);
         assert_eq!(sniff(b"MZ\x90\x00"), Kind::Pe);
-        assert_eq!(sniff(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]), Kind::Png);
+        assert_eq!(
+            sniff(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+            Kind::Png
+        );
         assert_eq!(sniff(&[0xff, 0xd8, 0xff, 0xe0]), Kind::Jpeg);
         assert_eq!(sniff(b"some readable subtitle text\n"), Kind::Text);
         assert_eq!(sniff(&[0, 1, 2, 0xff]), Kind::Unknown);
