@@ -54,8 +54,15 @@ struct Form {
     destination: String,
     digest: String,
     peer_profile: String,
+    /// A regex restricting a torrent source to matching files.
+    only: String,
     batch: bool,
     metalink: bool,
+}
+
+/// Does a pasted source string name a torrent: a magnet link or a .torrent file?
+fn is_torrent_source(source: &str) -> bool {
+    source.starts_with("magnet:") || source.to_ascii_lowercase().ends_with(".torrent")
 }
 
 #[derive(Clone)]
@@ -201,6 +208,11 @@ struct Desktop {
     query: String,
     searching: bool,
     files: Option<(String, Vec<(String, String)>)>,
+    /// Per-row selection state for the Discover file list.
+    file_selected: Vec<bool>,
+    /// The selected (name, url) rows behind a "Transfer selected" prefill, while
+    /// the open add form still matches them.
+    file_selection: Option<Vec<(String, String)>>,
     results: discover::Results,
     advanced: bool,
     confirm: Option<String>,
@@ -233,6 +245,9 @@ enum Message {
     Search(bool),
     Inspect(String, String),
     FileList(String, Result<Vec<(String, String)>, String>),
+    ToggleFile(usize),
+    SelectAllFiles(bool),
+    TransferSelected,
     Back,
     UseSource(String),
     Found(discover::Results),
@@ -250,6 +265,7 @@ enum Message {
     Destination(String),
     Digest(String),
     PeerProfile(String),
+    Only(String),
     Batch(bool),
     Metalink(bool),
     ToggleAdd,
@@ -357,6 +373,8 @@ fn main() -> Result<()> {
                 query: String::new(),
                 searching: false,
                 files: None,
+                file_selected: Vec::new(),
+                file_selection: None,
                 results: discover::Results::default(),
                 advanced: false,
                 confirm: None,
@@ -604,6 +622,7 @@ impl Desktop {
                 if !show {
                     self.form.digest.clear();
                     self.form.peer_profile.clear();
+                    self.form.only.clear();
                 }
                 return Task::none();
             }
@@ -627,13 +646,70 @@ impl Desktop {
             Message::FileList(label, rows) => {
                 self.searching = false;
                 match rows {
-                    Ok(files) => self.files = Some((label, files)),
+                    Ok(files) => {
+                        self.file_selected = vec![false; files.len()];
+                        self.file_selection = None;
+                        self.files = Some((label, files));
+                    }
                     Err(error) => self.error = Some(error),
                 }
                 return Task::none();
             }
+            Message::ToggleFile(index) => {
+                if let Some(selected) = self.file_selected.get_mut(index) {
+                    *selected = !*selected;
+                }
+                return Task::none();
+            }
+            Message::SelectAllFiles(all) => {
+                self.file_selected.fill(all);
+                return Task::none();
+            }
+            Message::TransferSelected => {
+                let Some((_, files)) = self.files.clone() else {
+                    return Task::none();
+                };
+                let selected: Vec<(String, String)> = files
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| self.file_selected.get(*index).copied().unwrap_or(false))
+                    .map(|(_, (name, url))| (name.clone(), url.clone()))
+                    .collect();
+                if selected.is_empty() {
+                    self.error = Some("Select at least one file.".into());
+                    return Task::none();
+                }
+                if !self.form.urls.is_empty()
+                    || !self.form.destination.is_empty()
+                    || !self.form.digest.is_empty()
+                    || !self.form.peer_profile.is_empty()
+                    || !self.form.only.is_empty()
+                {
+                    self.error = Some(
+                        "A transfer draft is open. Finish it or copy these file links.".into(),
+                    );
+                    return Task::none();
+                }
+                self.form = Form {
+                    urls: selected
+                        .iter()
+                        .map(|(_, url)| url.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    ..Default::default()
+                };
+                self.file_selection = Some(selected);
+                if self.active_tab != NavTab::Transfers {
+                    self.inspector.reset()
+                }
+                self.active_tab = NavTab::Transfers;
+                self.show_add = true;
+                return iced::widget::operation::focus("destination");
+            }
             Message::Back => {
                 self.files = None;
+                self.file_selected.clear();
+                self.file_selection = None;
                 return Task::none();
             }
             Message::UseSource(url) => {
@@ -650,6 +726,8 @@ impl Desktop {
                     urls: url,
                     ..Default::default()
                 };
+                self.file_selected.clear();
+                self.file_selection = None;
                 if self.active_tab != NavTab::Transfers {
                     self.inspector.reset()
                 }
@@ -796,6 +874,9 @@ impl Desktop {
                             self.form.destination.clear();
                             self.form.digest.clear();
                             self.form.peer_profile.clear();
+                            self.form.only.clear();
+                            self.file_selected.clear();
+                            self.file_selection = None;
                         }
                     }
                     Err(error) => self.error = Some(error),
@@ -816,6 +897,10 @@ impl Desktop {
             }
             Message::PeerProfile(value) => {
                 self.form.peer_profile = value;
+                return Task::none();
+            }
+            Message::Only(value) => {
+                self.form.only = value;
                 return Task::none();
             }
             Message::Batch(value) => {
@@ -974,7 +1059,12 @@ impl Desktop {
             "enter the destination path"
         );
         let destination = PathBuf::from(self.form.destination.trim());
+        let only = self.form.only.trim().to_owned();
         let jobs = if self.form.batch {
+            ensure!(
+                only.is_empty(),
+                "--only applies to a single-source transfer, not a batch"
+            );
             let manifest_path = self.form.urls.trim();
             ensure!(!manifest_path.is_empty(), "enter the manifest path");
             let format = if self.form.metalink {
@@ -995,34 +1085,84 @@ impl Desktop {
             for job in &jobs {
                 manifest::prepare_parent(&root, &job.destination)?;
             }
-            jobs
+            Ok(jobs)
         } else {
-            let sources = self
+            let sources: Vec<reqwest::Url> = self
                 .form
                 .urls
                 .split_whitespace()
                 .map(str::parse)
                 .collect::<Result<_, _>>()?;
-            let digest = self.form.digest.trim();
-            let mut job = Job {
-                sources,
-                destination,
-                length: None,
-                sha256: (!digest.is_empty()).then(|| digest.to_owned()),
-                pieces: None,
-                peer: Default::default(),
-            };
-            if !self.form.peer_profile.trim().is_empty() {
-                synkrisis::peer::Profile::read(std::path::Path::new(
-                    self.form.peer_profile.trim(),
-                ))?
-                .apply(&mut job)?;
+            // A "Transfer selected" prefill that still matches the form: one job
+            // per selected file under the destination directory — not one file
+            // fetched from interchangeable mirrors.
+            let selection = self
+                .file_selection
+                .as_ref()
+                .filter(|selection| selection.len() > 1)
+                .filter(|selection| {
+                    selection
+                        .iter()
+                        .map(|(_, url)| url.as_str())
+                        .eq(sources.iter().map(|url| url.as_str()))
+                });
+            if let Some(selection) = selection {
+                ensure!(
+                    destination.is_dir(),
+                    "the selected files need an existing destination directory"
+                );
+                let root = destination.canonicalize()?;
+                selection
+                    .iter()
+                    .map(|(name, url)| {
+                        let target = root.join(name);
+                        manifest::prepare_parent(&root, &target)?;
+                        Ok(Job {
+                            sources: vec![url.parse::<reqwest::Url>()?],
+                            destination: target,
+                            length: None,
+                            sha256: None,
+                            pieces: None,
+                            peer: Default::default(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            } else {
+                let digest = self.form.digest.trim();
+                let mut job = Job {
+                    sources,
+                    destination,
+                    length: None,
+                    sha256: (!digest.is_empty()).then(|| digest.to_owned()),
+                    pieces: None,
+                    peer: Default::default(),
+                };
+                if !self.form.peer_profile.trim().is_empty() {
+                    synkrisis::peer::Profile::read(std::path::Path::new(
+                        self.form.peer_profile.trim(),
+                    ))?
+                    .apply(&mut job)?;
+                }
+                Ok(vec![job])
             }
-            vec![job]
         };
-        Ok(Operation::Add {
-            jobs: jobs.into_iter().map(Into::into).collect(),
-        })
+        let mut transfers: Vec<control::Transfer> = jobs?.into_iter().map(Into::into).collect();
+        if !only.is_empty() {
+            let torrent = transfers.iter().any(|transfer| {
+                transfer
+                    .sources
+                    .iter()
+                    .any(|source| is_torrent_source(source))
+            });
+            ensure!(
+                torrent,
+                "--only applies to torrent sources (magnet or .torrent)"
+            );
+            for transfer in &mut transfers {
+                transfer.only = Some(only.clone());
+            }
+        }
+        Ok(Operation::Add { jobs: transfers })
     }
 
     fn resume(&self, id: u64) -> Result<Operation> {
@@ -1210,14 +1350,16 @@ impl Desktop {
                     .on_input(Message::Destination)
                     .on_submit(Message::Add),
                 checkbox(self.advanced)
-                    .label("Checksum and peer profile")
+                    .label("Checksum, peer profile and torrent only-regex")
                     .on_toggle(Message::Advanced),
             ]
             .extend(self.advanced.then(|| -> Element<'_, Message> {
                 row![
                     text_input("SHA-256 digest", &self.form.digest).on_input(Message::Digest),
                     text_input("Peer profile path", &self.form.peer_profile)
-                        .on_input(Message::PeerProfile)
+                        .on_input(Message::PeerProfile),
+                    text_input("Only files matching (regex, torrents)", &self.form.only)
+                        .on_input(Message::Only)
                 ]
                 .spacing(10)
                 .into()
@@ -1266,11 +1408,19 @@ impl Desktop {
 
     fn view_discover(&self) -> Element<'_, Message> {
         if let Some((label, files)) = &self.files {
+            let any_selected = self.file_selected.iter().any(|selected| *selected);
+            let selected_count = self
+                .file_selected
+                .iter()
+                .filter(|selected| **selected)
+                .count();
             let mut list = column![].spacing(6);
-            for (name, url) in files {
+            for (index, (name, url)) in files.iter().enumerate() {
+                let selected = self.file_selected.get(index).copied().unwrap_or(false);
                 list = list.push(
                     container(
                         row![
+                            checkbox(selected).on_toggle(move |_| Message::ToggleFile(index)),
                             text(name).size(14).width(Fill),
                             button("Copy link")
                                 .style(ghost_button)
@@ -1288,7 +1438,25 @@ impl Desktop {
                 );
             }
             return column![button("Back to results").style(ghost_button).on_press(Message::Back),
-                text(label).size(22),text(format!("{} files   /   Links use the provider’s reported revision. Choose a destination before starting.",files.len())).size(13).color(TEXT_MUTED),
+                text(label).size(22),
+                row![
+                    button("Select all")
+                        .style(ghost_button)
+                        .on_press(Message::SelectAllFiles(true)),
+                    button("Select none")
+                        .style(ghost_button)
+                        .on_press(Message::SelectAllFiles(false)),
+                    button(if selected_count > 1 {
+                        "Transfer selected files"
+                    } else {
+                        "Transfer selected"
+                    })
+                    .style(primary_button)
+                    .on_press_maybe(any_selected.then_some(Message::TransferSelected)),
+                    text(format!("{} files   /   Links use the provider’s reported revision. Choose a destination before starting.",files.len())).size(13).color(TEXT_MUTED),
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
                 scrollable(list).height(Fill)].spacing(16).into();
         }
         self.catalog_view()

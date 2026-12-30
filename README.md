@@ -45,6 +45,7 @@ synkrisis org/repo                          # a whole Hugging Face repo, into ./
 synkrisis org/repo '*Q4_K_M*' ./models      # only the files that match
 synkrisis https://example.org/file.tar.zst  # any link
 synkrisis 'magnet:?xt=urn:btih:...'         # a magnet or .torrent file
+synkrisis big.torrent --only 'fg-03\.bin' ./out   # one file out of a large torrent
 synkrisis org/repo --dry-run                # list what would be fetched, then stop
 synkrisis                                   # what is running and what finished
 ```

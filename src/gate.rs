@@ -373,6 +373,14 @@ pub struct Receipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub files: Vec<FileReport>,
+    /// The `--only` regex a torrent fetch was restricted to, when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    /// What the piece hashes were checked against before this receipt: `full` —
+    /// every claimed piece hash-verified in this session; `sampled` — a resumed
+    /// fastresume bitmap trusted after librqbit's sampled recheck only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub piece_check: Option<&'static str>,
 }
 
 impl Receipt {
@@ -401,6 +409,8 @@ impl Receipt {
             info_hash,
             name,
             files,
+            selection: None,
+            piece_check: None,
         })
     }
 

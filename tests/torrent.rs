@@ -50,6 +50,7 @@ async fn a_complete_torrent_passes_the_gate_and_delivers() {
                 loopback: true,
                 ..Default::default()
             },
+            None,
             &stop,
             &|p| {
                 if let Some(map) = p.piece_map
@@ -143,6 +144,97 @@ async fn seed_existing_verifies_and_enters_seeding_phase() {
     tokio::fs::remove_dir_all(&root).await.ok();
 }
 
+/// One file out of a multi-file torrent: the selection reaches the session, the
+/// unselected placeholders never reach the gate, and the receipt records both.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_selection_delivers_a_single_file() {
+    let root = std::env::temp_dir().join(format!("synkrisis-only-e2e-{}", std::process::id()));
+    tokio::fs::remove_dir_all(&root).await.ok();
+    let data = root.join("bundle");
+    tokio::fs::create_dir_all(data.join("nested"))
+        .await
+        .unwrap();
+    let wanted = b"the one file we need\n";
+    let unwanted = b"everything else\n";
+    tokio::fs::write(data.join("wanted.bin"), wanted)
+        .await
+        .unwrap();
+    tokio::fs::write(data.join("nested/unwanted.bin"), unwanted)
+        .await
+        .unwrap();
+
+    let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
+    let created =
+        librqbit::create_torrent(&data, librqbit::CreateTorrentOptions::default(), &spawner)
+            .await
+            .unwrap();
+    let source = root.join("bundle.torrent");
+    tokio::fs::write(&source, created.as_bytes().unwrap())
+        .await
+        .unwrap();
+    let source = source.to_str().unwrap().to_owned();
+
+    let state = root.join("state");
+    let plan = torrent::plan(&source).await.unwrap();
+    let name = plan.name.clone().unwrap();
+    // librqbit roots a multi-file torrent under a `<name>/` subfolder of the
+    // session's output folder, so the complete data goes there, not at its root.
+    let staging = state.join("torrents").join(&name).join(&name);
+    tokio::fs::create_dir_all(staging.join("nested"))
+        .await
+        .unwrap();
+    tokio::fs::write(staging.join("wanted.bin"), wanted)
+        .await
+        .unwrap();
+    tokio::fs::write(staging.join("nested/unwanted.bin"), unwanted)
+        .await
+        .unwrap();
+
+    let destination = root.join("out");
+    tokio::fs::create_dir_all(&destination).await.unwrap();
+    let stop = CancellationToken::new();
+    let selection = r"(^|/)wanted\.bin$".to_owned();
+    let receipt = tokio::time::timeout(
+        Duration::from_secs(60),
+        torrent::fetch_with_seed(
+            &source,
+            destination.clone(),
+            &state,
+            &torrent::SeedConfig {
+                loopback: true,
+                ..Default::default()
+            },
+            Some(selection.clone()),
+            &stop,
+            &|_| {},
+        ),
+    )
+    .await
+    .expect("the local torrent did not complete")
+    .unwrap();
+
+    assert_eq!(receipt.files.len(), 1, "only the selected file is gated");
+    assert_eq!(receipt.files[0].name, "bundle/wanted.bin");
+    assert_eq!(receipt.files[0].verdict, "ok");
+    assert_eq!(receipt.selection, Some(selection.clone()));
+    assert_eq!(receipt.piece_check, Some("full"));
+    let delivered = receipt.files[0].delivered.as_ref().unwrap();
+    assert_eq!(
+        delivered.path,
+        destination
+            .join("bundle")
+            .join("wanted.bin")
+            .display()
+            .to_string()
+    );
+    assert_eq!(tokio::fs::read(&delivered.path).await.unwrap(), wanted);
+    assert!(
+        !destination.join("bundle/nested").exists(),
+        "the unselected placeholder never crossed into the destination"
+    );
+    tokio::fs::remove_dir_all(&root).await.ok();
+}
+
 /// A server that goes quiet, first before the torrent file and then after it.
 /// It must stop when asked either way.
 #[tokio::test(flavor = "multi_thread")]
@@ -188,6 +280,7 @@ async fn waiting_on_a_silent_server_can_be_stopped() {
                     loopback: true,
                     ..Default::default()
                 },
+                None,
                 &stop,
                 &|_| {},
             ),

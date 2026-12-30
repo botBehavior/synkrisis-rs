@@ -42,6 +42,10 @@ pub struct Transfer {
     pub pieces: Option<PieceHashes>,
     #[serde(default)]
     pub peer: crate::peer::Config,
+    /// A regex restricting a torrent source to matching files. The HTTP engine
+    /// ignores it today; torrent routing through the queue is its consumer.
+    #[serde(default)]
+    pub only: Option<String>,
 }
 
 impl From<Job> for Transfer {
@@ -57,6 +61,7 @@ impl From<Job> for Transfer {
             sha256: job.sha256,
             pieces: job.pieces,
             peer: job.peer,
+            only: None,
         }
     }
 }

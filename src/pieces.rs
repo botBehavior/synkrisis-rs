@@ -9,6 +9,9 @@ pub struct Map {
     pub count: u32,
     pub piece_bytes: u64,
     pub local: Vec<u32>,
+    /// True when every claimed piece was hash-verified against the metadata in this
+    /// session. A resumed fastresume bitmap is trusted after only librqbit's sampled
+    /// recheck, so a resume reports false until its pieces are re-downloaded.
     pub checked: bool,
     pub supply: Supply,
 }

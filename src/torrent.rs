@@ -297,6 +297,40 @@ fn slugify(name: &str) -> String {
     slug.trim().chars().take(64).collect()
 }
 
+/// Combine repeatable `--only` patterns into the single regex librqbit takes.
+/// Each pattern is used as-is when it compiles as a regex, and escaped to a
+/// literal when it does not, so a plain name still selects by substring.
+pub fn only_regex(patterns: &[String]) -> Option<String> {
+    if patterns.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = patterns
+        .iter()
+        .map(|pattern| match regex::Regex::new(pattern) {
+            Ok(_) => format!("(?:{pattern})"),
+            Err(_) => format!("(?:{})", regex::escape(pattern)),
+        })
+        .collect();
+    Some(parts.join("|"))
+}
+
+/// Keep only the staged files the session selected, when a selection is in play.
+/// librqbit opens every file of a torrent up front, so unselected ones sit in
+/// the staging folder as zero-byte placeholders and must not reach the gate.
+fn keep_selected(
+    staging: &Path,
+    staged: Vec<(PathBuf, u64)>,
+    selected: Option<&[PathBuf]>,
+) -> Vec<(PathBuf, u64)> {
+    match selected {
+        Some(wanted) => staged
+            .into_iter()
+            .filter(|(relative, _)| wanted.contains(&staging.join(relative)))
+            .collect(),
+        None => staged,
+    }
+}
+
 async fn staged_files(root: &Path) -> Result<Vec<(PathBuf, u64)>> {
     let mut files = Vec::new();
     visit(root, root, &mut files).await?;
@@ -377,6 +411,7 @@ fn torrent_map(
     api: &librqbit::Api,
     handle: &ManagedTorrent,
     stats: &librqbit::TorrentStats,
+    checked: bool,
 ) -> Option<crate::pieces::Map> {
     use crate::pieces::{CELLS, Map, Supply};
     let (have, count) = api.api_dump_haves(handle.id().into()).ok()?;
@@ -390,7 +425,7 @@ fn torrent_map(
     let mut map = Map {
         count,
         piece_bytes,
-        checked: true,
+        checked,
         local: vec![0; CELLS.min(count as usize)],
         supply: Supply::Swarm {
             connected: peers.live,
@@ -467,19 +502,23 @@ pub async fn fetch(
         destination,
         state,
         &SeedConfig::default(),
+        None,
         stop,
         progress,
     )
     .await
 }
 
-/// Download one torrent with optional post-completion seeding.
+/// Download one torrent with optional post-completion seeding. `only` is the
+/// combined `--only` regex: when set, the session downloads only the files
+/// whose in-torrent path matches it, and the gate and delivery see only those.
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_with_seed(
     what: &str,
     destination: PathBuf,
     state: &Path,
     seed: &SeedConfig,
+    only: Option<String>,
     stop: &CancellationToken,
     progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Result<gate::Receipt> {
@@ -500,7 +539,14 @@ pub async fn fetch_with_seed(
         .await
         .with_context(|| format!("create {}", staging.display()))?;
 
-    let options = build_session_options(root.join("session").join(&slug), seed, stop);
+    let session_folder = root.join("session").join(&slug);
+    // Persisted state means a resume: librqbit then re-samples the bitmap instead
+    // of re-hashing every piece, so "present" is not yet "verified".
+    let resumed = session_folder.join("session.json").exists()
+        || (!hash.is_empty() && session_folder.join(format!("{hash}.bitv")).exists());
+    let checked = !resumed;
+
+    let options = build_session_options(session_folder.clone(), seed, stop);
     let session = Session::new_with_opts(staging.clone(), options)
         .await
         .context("start the torrent session")?;
@@ -513,6 +559,7 @@ pub async fn fetch_with_seed(
         add,
         Some(AddTorrentOptions {
             overwrite: true,
+            only_files_regex: only.clone(),
             peer_opts: Some(PeerConnectionOptions {
                 max_request_window: Some(256),
                 ..Default::default()
@@ -545,7 +592,7 @@ pub async fn fetch_with_seed(
             librqbit::TorrentStatsState::Initializing { .. }
         );
         progress(Progress {
-            piece_map: torrent_map(&api, &handle, &stats),
+            piece_map: torrent_map(&api, &handle, &stats, checked),
             phase: if checking { Phase::Probing } else { phase },
             bytes: if checking { 0 } else { stats.progress_bytes },
             reused_bytes: 0,
@@ -581,12 +628,33 @@ pub async fn fetch_with_seed(
     }
     sample(Phase::Verifying)?;
     let total_bytes = handle.stats().total_bytes;
+    // The selection as librqbit resolved it, while the handle is still live: file
+    // ids index the metadata's file list, padding included. The paths are absolute
+    // under the session's own output folder — a multi-file torrent lands in a
+    // `<name>/` subfolder there, which the metadata's relative filenames lack.
+    let selected: Option<Vec<PathBuf>> = handle.only_files().map(|ids| {
+        let output = handle.output_folder().to_path_buf();
+        handle
+            .with_metadata(|meta| {
+                ids.iter()
+                    .filter_map(|id| meta.file_infos.get(*id))
+                    .filter(|info| !info.attrs.padding)
+                    .map(|info| output.join(info.relative_filename.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
     if !seed.seed_after {
         session.stop().await;
     }
 
-    let staged = staged_files(&staging).await?;
-    ensure!(!staged.is_empty(), "the torrent delivered no files");
+    let staged = keep_selected(&staging, staged_files(&staging).await?, selected.as_deref());
+    let empty = if selected.is_some() {
+        "the --only selection matched no files on disk"
+    } else {
+        "the torrent delivered no files"
+    };
+    ensure!(!staged.is_empty(), "{empty}");
     let clamscan = gate::find("clamscan");
     let concurrency = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8))
@@ -624,6 +692,8 @@ pub async fn fetch_with_seed(
     let inspections: Vec<_> = results.into_iter().flatten().collect();
     let mut receipt =
         gate::Receipt::assemble(plan.info_hash.clone(), plan.name.clone(), inspections)?;
+    receipt.selection = only;
+    receipt.piece_check = Some(if resumed { "sampled" } else { "full" });
     let failed = receipt.failed();
     ensure!(
         failed.is_empty(),
@@ -705,7 +775,6 @@ pub async fn fetch_with_seed(
     }
     // Everything staged is delivered. A leftover copy would hold as much disk as the release,
     // and a resume record for files that are gone would claim they are complete.
-    let session_folder = root.join("session").join(&slug);
     let _ = tokio::fs::remove_file(session_folder.join("session.json")).await;
     let _ = tokio::fs::remove_file(session_folder.join(format!("{hash}.bitv"))).await;
     let _ = tokio::fs::remove_dir_all(&staging).await;
@@ -1108,6 +1177,50 @@ mod tests {
             build_session_options(PathBuf::from("unused"), &seed, &CancellationToken::new());
         assert!(!options.disable_upload);
         assert!(options.listen.is_some());
+    }
+
+    #[test]
+    fn only_patterns_combine_into_one_regex() {
+        assert_eq!(only_regex(&[]), None);
+        let combined = only_regex(&[
+            "fg-03".to_owned(),
+            "setup\\.exe".to_owned(),
+            "unclosed(".to_owned(),
+        ])
+        .unwrap();
+        let regex = regex::Regex::new(&combined).unwrap();
+        assert!(regex.is_match("Big/fg-03.bin"));
+        assert!(regex.is_match("Big/setup.exe"));
+        // The uncompilable pattern falls back to a literal, still matching itself.
+        assert!(regex.is_match("x/unclosed(y"));
+        assert!(!regex.is_match("fg-04.bin"));
+        // A pattern with top-level alternation keeps its own grouping.
+        let combined = only_regex(&["a|b".to_owned(), "c".to_owned()]).unwrap();
+        let regex = regex::Regex::new(&combined).unwrap();
+        assert!(regex.is_match("a") && regex.is_match("b") && regex.is_match("c"));
+        assert!(!regex.is_match("d"));
+    }
+
+    #[test]
+    fn unselected_placeholders_stay_out_of_the_gate() {
+        let staging = PathBuf::from("/staging");
+        let staged = vec![
+            (PathBuf::from("bundle/fg-03.bin"), 100),
+            (PathBuf::from("bundle/fg-04.bin"), 0),
+            (PathBuf::from("bundle/setup.exe"), 0),
+        ];
+        // No selection: everything staged is delivered.
+        assert_eq!(keep_selected(&staging, staged.clone(), None).len(), 3);
+        // A selection: only the chosen files survive; zero-byte placeholders do not.
+        let selected = keep_selected(
+            &staging,
+            staged,
+            Some(&[
+                PathBuf::from("/staging/bundle/fg-03.bin"),
+                PathBuf::from("/staging/bundle/missing.bin"),
+            ]),
+        );
+        assert_eq!(selected, vec![(PathBuf::from("bundle/fg-03.bin"), 100)]);
     }
 }
 

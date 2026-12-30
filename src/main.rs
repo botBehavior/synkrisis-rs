@@ -27,7 +27,8 @@ huggingface.co link (repo page, /tree/, /blob/, /resolve/), a plain http(s) URL,
 .json / .meta4 batch manifest. Arguments with * or ? are file patterns for repo pulls.\n\
 A repo lands in ./<repo>, a file in ./<file name>, unless WHERE says otherwise.\n\
 magnet: links and .torrent files run through the torrent engine, staged under the\n\
-state directory and delivered through the safe-file gate.\n\
+state directory and delivered through the safe-file gate. `--only PATTERN` (repeatable,\n\
+regex over the in-torrent path) downloads single files out of a large torrent.\n\
 With nothing at all, shows what is transferring now and what finished recently."
 )]
 struct Cli {
@@ -51,6 +52,10 @@ struct Simple {
     /// Only files matching this pattern (repeatable; same as a bare pattern argument).
     #[arg(short, long, value_name = "PATTERN")]
     include: Vec<String>,
+    /// Only torrent files whose in-torrent path matches this regex
+    /// (repeatable; the patterns OR together; plain names match as literals).
+    #[arg(long, value_name = "PATTERN")]
+    only: Vec<String>,
     /// Resolve and list what would be fetched, then stop.
     #[arg(long)]
     dry_run: bool,
@@ -155,6 +160,10 @@ enum Command {
         length: Option<u64>,
         #[arg(long)]
         peer_profile: Option<PathBuf>,
+        /// Only torrent files whose in-torrent path matches this regex
+        /// (repeatable; the patterns OR together; plain names match as literals).
+        #[arg(long, value_name = "PATTERN")]
+        only: Vec<String>,
         #[command(flatten)]
         transfer: TransferOptions,
     },
@@ -673,6 +682,7 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
             sha256,
             length,
             peer_profile,
+            only,
             transfer,
         } => {
             if let Some(url) = url
@@ -701,11 +711,13 @@ async fn run(cli: Cli, stop: &CancellationToken) -> Result<()> {
                     &transfer,
                     name,
                     &synkrisis::torrent::SeedConfig::default(),
+                    synkrisis::torrent::only_regex(&only),
                     stop,
                 )
                 .await?;
                 return Ok(());
             }
+            ensure!(only.is_empty(), "--only applies to torrent sources");
             let engine = transfer.engine()?;
             if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
                 tokio::fs::create_dir_all(parent)
@@ -806,6 +818,7 @@ async fn simple(
     let Simple {
         rest,
         mut include,
+        only,
         dry_run,
         jobs: max_jobs,
         registry,
@@ -853,6 +866,7 @@ async fn simple(
     // Magnets and .torrent files run through the torrent engine.
     if synkrisis::torrent::is_torrent(&what) {
         ensure!(include.is_empty(), "patterns only apply to repo pulls");
+        let only = synkrisis::torrent::only_regex(&only);
         return torrent_simple(
             &what,
             destination,
@@ -861,10 +875,12 @@ async fn simple(
             state,
             dry_run,
             &seed_cfg,
+            only,
             stop,
         )
         .await;
     }
+    ensure!(only.is_empty(), "--only applies to torrent sources");
 
     // A manifest on disk runs as a batch.
     let local = Path::new(&what);
@@ -1205,6 +1221,7 @@ async fn torrent_simple(
     state: &Path,
     dry_run: bool,
     seed: &synkrisis::torrent::SeedConfig,
+    only: Option<String>,
     stop: &CancellationToken,
 ) -> Result<()> {
     let plan = tokio::select! {
@@ -1228,23 +1245,64 @@ async fn torrent_simple(
     if plan.files.is_empty() {
         println!("  (the file list resolves once peers answer; the link carries metadata)");
     } else {
-        let shown = if plan.files.len() <= 20 || dry_run {
-            plan.files.len()
+        // The same unanchored match librqbit applies, so the preview shows what
+        // --only would actually select — including when padding shifts file ids.
+        let selected: Option<Vec<&(String, u64)>> = only.as_deref().and_then(|regex| {
+            let compiled = regex::Regex::new(regex).ok()?;
+            Some(
+                plan.files
+                    .iter()
+                    .filter(|(file, _)| compiled.is_match(file))
+                    .collect(),
+            )
+        });
+        if let Some(selected) = &selected {
+            ensure!(
+                !selected.is_empty(),
+                "--only matched none of the torrent's files"
+            );
+            println!(
+                "  {} of {} files match --only",
+                selected.len(),
+                plan.files.len()
+            );
+            let shown = if selected.len() <= 20 || dry_run {
+                selected.len()
+            } else {
+                12
+            };
+            for (file, size) in selected.iter().take(shown) {
+                println!("    {:<58} {:>10}", file, human(*size));
+            }
+            if shown < selected.len() {
+                println!("    … and {} more", selected.len() - shown);
+            }
+            let bytes: u64 = selected.iter().map(|(_, size)| *size).sum();
+            println!(
+                "  {} file{}, {}",
+                selected.len(),
+                if selected.len() == 1 { "" } else { "s" },
+                human(bytes)
+            );
         } else {
-            12
-        };
-        for (file, size) in &plan.files[..shown] {
-            println!("  {:<60} {:>10}", file, human(*size));
+            let shown = if plan.files.len() <= 20 || dry_run {
+                plan.files.len()
+            } else {
+                12
+            };
+            for (file, size) in &plan.files[..shown] {
+                println!("  {:<60} {:>10}", file, human(*size));
+            }
+            if shown < plan.files.len() {
+                println!("  … and {} more", plan.files.len() - shown);
+            }
+            println!(
+                "  {} file{}, {}",
+                plan.files.len(),
+                if plan.files.len() == 1 { "" } else { "s" },
+                human(plan.files.iter().map(|(_, size)| size).sum())
+            );
         }
-        if shown < plan.files.len() {
-            println!("  … and {} more", plan.files.len() - shown);
-        }
-        println!(
-            "  {} file{}, {}",
-            plan.files.len(),
-            if plan.files.len() == 1 { "" } else { "s" },
-            human(plan.files.iter().map(|(_, size)| size).sum())
-        );
     }
     if dry_run {
         return Ok(());
@@ -1257,12 +1315,13 @@ async fn torrent_simple(
         );
     }
     eprintln!("{} → {}", name, target.display());
-    torrent_live(what, target, state, &transfer, name, seed, stop).await?;
+    torrent_live(what, target, state, &transfer, name, seed, only, stop).await?;
     Ok(())
 }
 
 /// Run one torrent download with the recorder and live line, then report the gate
 /// receipt the way other transfers report theirs.
+#[allow(clippy::too_many_arguments)]
 async fn torrent_live(
     what: &str,
     destination: PathBuf,
@@ -1270,6 +1329,7 @@ async fn torrent_live(
     transfer: &TransferOptions,
     name: String,
     seed: &synkrisis::torrent::SeedConfig,
+    only: Option<String>,
     stop: &CancellationToken,
 ) -> Result<synkrisis::gate::Receipt> {
     use std::io::{IsTerminal, Write};
@@ -1285,7 +1345,8 @@ async fn torrent_live(
     let live = std::io::stderr().is_terminal() && !transfer.json;
     let started = std::time::Instant::now();
     let printer = progress_printer(transfer.progress, 1, recorder.as_ref());
-    let work = synkrisis::torrent::fetch_with_seed(what, destination, state, seed, stop, &printer);
+    let work =
+        synkrisis::torrent::fetch_with_seed(what, destination, state, seed, only, stop, &printer);
     tokio::pin!(work);
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let result = loop {
@@ -1319,7 +1380,10 @@ async fn torrent_live(
             bytes: receipt.files.iter().map(|file| file.bytes).sum(),
             reused_bytes: 0,
             sha256_verified: true,
-            piece_hashes_verified: true,
+            // The gate hashes the delivered bytes; only a session that hash-checked
+            // every piece against the metadata (a fresh download, not a resumed
+            // fastresume bitmap) may claim the piece hashes were verified.
+            piece_hashes_verified: receipt.piece_check == Some("full"),
             peer_bytes: 0,
             uploaded_bytes: 0,
             sources: Vec::new(),

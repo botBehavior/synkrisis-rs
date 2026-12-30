@@ -1085,6 +1085,7 @@ async fn desktop_reattaches_to_background_worker_with_cli_still_disabled() {
                 sha256: Some(format!("{:x}", Sha256::digest(DATA))),
                 pieces: None,
                 peer: synkrisis::peer::Config::default(),
+                only: None,
             }],
         })
         .await

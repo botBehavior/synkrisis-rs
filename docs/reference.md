@@ -50,6 +50,17 @@ synkrisis batch release.meta4 --format metalink --output-dir ./downloads
 
 `length`, `sha256`, `pieces` and `peer` are optional. A piece table is `{"bytes":4194304,"sha256":["...", "..."]}`, in file order and including the short last piece. Metalink 4 files bring their own mirrors and hashes.
 
+## Torrent selection
+
+A large torrent does not have to arrive whole. `--only PATTERN` downloads just the files whose in-torrent path matches the regex; repeat the flag and the patterns OR together. A plain name works — a pattern that is not a valid regex is matched as a literal.
+
+```sh
+synkrisis big.torrent --only 'fg-03\.bin' ./out       # one file of a repack
+synkrisis big.torrent --only 'weights/' --seed ./out  # one subtree, then share it
+```
+
+Files outside the selection are filtered out before the safe-file gate, so they neither block a delivery nor get scanned. The receipt beside the files records the selection, and whether the piece hashes were checked in full (`piece_check: "full"`) or only re-sampled after a resume (`"sampled"`).
+
 ## Sharing
 
 `synkrisis seed` takes a torrent and the folder that holds its files. Pass the released folder itself, not its parent. It reads every piece before going online.
