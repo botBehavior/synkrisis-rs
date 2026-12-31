@@ -213,7 +213,9 @@ pub fn source_url(url: &reqwest::Url) -> Option<String> {
         "magnet" => Some(url.as_str().to_owned()),
         "file" => {
             let path = url.to_file_path().ok()?;
-            is_torrent(&path.display().to_string()).then(|| url.as_str().to_owned())
+            // Return the PATH, not the URL string: plan()/fetch open `what` on the
+            // filesystem, and File::open("file:///…") is an ENOENT waiting to happen.
+            is_torrent(&path.display().to_string()).then(|| path.to_string_lossy().into_owned())
         }
         _ => None,
     }
@@ -560,8 +562,13 @@ pub async fn fetch_with_seed(
         Some(AddTorrentOptions {
             overwrite: true,
             only_files_regex: only.clone(),
+            // Speed knobs (Carter 2026-12-31: "fix synkrisis so it downloads
+            // faster"): the peer cap was librqbit's inherited 128, the request
+            // window a 256 hardcode, tracker refresh at default interval.
+            peer_limit: Some(600),
+            force_tracker_interval: Some(std::time::Duration::from_secs(300)),
             peer_opts: Some(PeerConnectionOptions {
-                max_request_window: Some(256),
+                max_request_window: Some(1024),
                 ..Default::default()
             }),
             ..AddTorrentOptions::default()
