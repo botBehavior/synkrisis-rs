@@ -86,16 +86,18 @@ struct Simple {
 
 #[derive(Args)]
 struct TransferOptions {
-    /// Concurrent range requests [default: 4; 16 for the short form].
+    /// Concurrent range requests [default: 16].
     #[arg(long)]
     requests: Option<usize>,
-    /// Concurrent requests per origin [default: 4; 16 for the short form].
+    /// Concurrent requests per origin [default: matches --requests].
     #[arg(long)]
     requests_per_origin: Option<usize>,
-    #[arg(long, default_value_t = 32 * 1024 * 1024)]
-    buffer_bytes: usize,
-    #[arg(long, default_value_t = 4 * 1024 * 1024)]
-    piece_bytes: usize,
+    /// Range buffer in bytes [default: one piece per concurrent request].
+    #[arg(long)]
+    buffer_bytes: Option<usize>,
+    /// Piece size in bytes [default: 16 MiB].
+    #[arg(long)]
+    piece_bytes: Option<usize>,
     #[arg(long, default_value_t = 30)]
     timeout_seconds: u64,
     #[arg(long, value_name = "BYTES_PER_SECOND")]
@@ -119,11 +121,22 @@ impl TransferOptions {
     }
 
     fn requests(&self) -> usize {
-        self.requests.unwrap_or(4)
+        self.requests.unwrap_or(16)
     }
 
     fn engine(&self) -> Result<Engine> {
         ensure!(self.timeout_seconds > 0, "timeout must be positive");
+        let requests = self.requests();
+        let buffer_bytes = self
+            .buffer_bytes
+            .unwrap_or(16 * 1024 * 1024 * requests.min(128));
+        // The piece size defaults to 16 MiB, capped so one piece per concurrent
+        // request fits the range buffer — the durable-memory bound then never
+        // silently caps the request budget. An explicit --piece-bytes is taken
+        // as given and the engine validates the pair.
+        let piece_bytes = self
+            .piece_bytes
+            .unwrap_or((16 * 1024 * 1024).min(buffer_bytes / requests.max(1)));
         let mut network = synkrisis::Network::from_environment()?;
         for scope in &self.auth_env {
             network = network.with_bearer_env(scope)?;
@@ -133,10 +146,10 @@ impl TransferOptions {
         }
         Engine::with_network(
             Options {
-                requests: self.requests(),
-                requests_per_origin: self.requests_per_origin.unwrap_or(4),
-                buffer_bytes: self.buffer_bytes,
-                piece_bytes: self.piece_bytes,
+                requests,
+                requests_per_origin: self.requests_per_origin.unwrap_or(requests),
+                buffer_bytes,
+                piece_bytes,
                 timeout: Duration::from_secs(self.timeout_seconds),
                 bandwidth_bytes_per_second: self.bandwidth,
             },

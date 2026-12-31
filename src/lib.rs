@@ -76,11 +76,19 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
+        // The set that shipped with the engine (4 requests, 4 per origin, 4 MiB
+        // pieces, 32 MiB buffer) silently capped in-flight pieces at
+        // buffer_bytes / piece_bytes = 8 whatever the caller asked for, and a
+        // single-origin pull (Hugging Face) saw four connections. 16/16 with
+        // 16 MiB pieces matches the short form's own default and the FRACT
+        // baseline's fastest clean configuration (build-docs/
+        // fract-baseline-06715f1). The buffer holds one piece per concurrent
+        // request, so the durable-memory bound stops capping the request budget.
         Self {
-            requests: 4,
-            requests_per_origin: 4,
-            buffer_bytes: 32 * 1024 * 1024,
-            piece_bytes: 4 * 1024 * 1024,
+            requests: 16,
+            requests_per_origin: 16,
+            buffer_bytes: 256 * 1024 * 1024,
+            piece_bytes: 16 * 1024 * 1024,
             timeout: Duration::from_secs(30),
             bandwidth_bytes_per_second: None,
         }
@@ -256,11 +264,18 @@ impl Engine {
             "piece size exceeds the configured range buffer"
         );
         ensure!(
+            options.buffer_bytes >= options.piece_bytes * options.requests,
+            "range buffer must hold one piece per concurrent request; raise --buffer-bytes or lower --requests / --piece-bytes"
+        );
+        ensure!(
             options.bandwidth_bytes_per_second != Some(0),
             "bandwidth limit must be positive"
         );
         ensure!(!options.timeout.is_zero(), "timeout must be positive");
-        let pool_size = options.requests.clamp(1, 8);
+        // One pooled client per concurrent request, bounded: with HTTP/1.1 origins
+        // the client count caps the connection count, so clamping it below the
+        // request budget silently halves parallelism again.
+        let pool_size = options.requests.clamp(1, 64);
         let mut clients = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
             clients.push(

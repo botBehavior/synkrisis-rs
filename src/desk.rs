@@ -390,9 +390,11 @@ impl Workers {
         let mut command = self.command();
         command.arg(&item.what).arg(into);
         // Wide by default: this is one person's own line, and servers push back with 429s
-        // that the engine already honours.
+        // the engine already honours. 48 × 4 MiB pieces stay inside the 256 MiB range
+        // buffer, so the durable-memory bound never caps the request budget.
         command.args(["--jobs", "8", "--requests", "48"]);
-        command.args(["--requests-per-origin", "48", "--buffer-bytes", "268435456"]);
+        command.args(["--requests-per-origin", "48", "--piece-bytes", "4194304"]);
+        command.args(["--buffer-bytes", "268435456"]);
         for path in &item.only {
             // One word, so a file name can never read as a flag.
             command.arg(format!("--include={path}"));
